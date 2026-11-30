@@ -1,0 +1,69 @@
+[Event "High"]
+[Site "Test"]
+[Date "2020.01.01"]
+[Round "1"]
+[White "Alice"]
+[Black "Bob"]
+[WhiteElo "2500"]
+[BlackElo "2400"]
+[Result "1-0"]
+
+1. e4 {main comment} e5 2. Nf3! Nc6 (2... d6) 3. Bb5 a6 1-0
+
+[Event "Low"]
+[Site "Test"]
+[Date "2019.01.01"]
+[Round "2"]
+[White "Carol"]
+[Black "Dave"]
+[WhiteElo "1500"]
+[BlackElo "1400"]
+[Result "0-1"]
+
+1. d4 d5 2. c4 e6 0-1
+
+[Event "Draw"]
+[Site "Test"]
+[Date "2021.06.01"]
+[Round "3"]
+[White "Eve"]
+[Black "Frank"]
+[WhiteElo "2100"]
+[BlackElo "2050"]
+[Result "1/2-1/2"]
+
+1. e4 c5 2. Nf3 d6 1/2-1/2
+
+[Event "Missing"]
+[Site "Test"]
+[Date "2022.02.02"]
+[Round "4"]
+[White "Grace"]
+[Black "Heidi"]
+[Result "1-0"]
+
+1. e4 e6 1-0
+
+[Event "Short"]
+[Site "Test"]
+[Date "2023.03.03"]
+[Round "5"]
+[White "Ivan"]
+[Black "Judy"]
+[WhiteElo "2600"]
+[BlackElo "2550"]
+[Result "1-0"]
+
+1. e4 e5 1-0
+
+[Event "Broken"]
+[Site "Test"]
+[Date "2024.04.04"]
+[Round "6"]
+[White "Mallory"]
+[Black "Oscar"]
+[WhiteElo "2300"]
+[BlackElo "2200"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Bxc7 1-0

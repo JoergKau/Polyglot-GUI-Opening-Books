@@ -1,0 +1,56 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Check tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          test "v$VERSION" = "$GITHUB_REF_NAME" || {
+            echo "error: tag $GITHUB_REF_NAME does not match v$VERSION"
+            exit 1
+          }
+      - name: Tests
+        run: cargo test --locked
+      - name: Package universal macOS app
+        run: UNIVERSAL=1 ./scripts/package-macos.sh
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: polyglot-studio-macos-universal
+          path: |
+            dist/*.zip
+            dist/*.dmg
+          if-no-files-found: error
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.zip
+            dist/*.dmg
+          body: |
+            macOS universal build for Apple Silicon and Intel.
+
+            The app is ad-hoc signed but not notarized. On first launch,
+            right-click **Polyglot Studio.app** and choose **Open**. See
+            `INSTALL.txt` inside the archive for the quarantine workaround.
+
+            License: AGPL-3.0-or-later. See `LICENSE` and `CREDITS.md`.

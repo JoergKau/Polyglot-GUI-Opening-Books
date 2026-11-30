@@ -1,0 +1,80 @@
+[Event "Alpha"]
+[Site "?"]
+[Date "2026.01.01"]
+[Round "1"]
+[White "Alpha"]
+[Black "Beta"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 1-0
+
+[Event "Beta"]
+[Site "?"]
+[Date "2026.01.02"]
+[Round "1"]
+[White "Gamma"]
+[Black "Delta"]
+[Result "0-1"]
+
+1. d4 d5 2. c4 e6 3. Nc3 Nf6 0-1
+
+[Event "Gamma"]
+[Site "?"]
+[Date "2026.01.03"]
+[Round "1"]
+[White "Epsilon"]
+[Black "Zeta"]
+[Result "1/2-1/2"]
+
+1. e4 c5 2. Nf3 d6 3. d4 cxd4 4. Nxd4 Nf6 1/2-1/2
+
+[Event "Delta"]
+[Site "?"]
+[Date "2026.01.04"]
+[Round "1"]
+[White "Eta"]
+[Black "Theta"]
+[Result "1-0"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 1-0
+
+[Event "Epsilon"]
+[Site "?"]
+[Date "2026.01.05"]
+[Round "1"]
+[White "Iota"]
+[Black "Kappa"]
+[Result "0-1"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 0-1
+
+[Event "Zeta"]
+[Site "?"]
+[Date "2026.01.06"]
+[Round "1"]
+[White "Lambda"]
+[Black "Mu"]
+[Result "1/2-1/2"]
+
+1. e4 e5 2. Nf3 Nc6 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 1/2-1/2
+
+[Event "Eta"]
+[Site "?"]
+[Date "2026.01.07"]
+[Round "1"]
+[White "Nu"]
+[Black "Xi"]
+[Result "1-0"]
+
+1. e4 (1. d4 d5) e5 2. Nf3! {a good move} Nc6?! 3. Bb5 a6 4. Ba4 Nf6 5. O-O Be7 1-0
+
+[Event "Promotion"]
+[Site "?"]
+[Date "2026.01.08"]
+[Round "1"]
+[White "Omicron"]
+[Black "Pi"]
+[Result "1-0"]
+[FEN "8/P7/8/8/8/8/8/K6k w - - 0 1"]
+
+1. a8=Q+ 1-0

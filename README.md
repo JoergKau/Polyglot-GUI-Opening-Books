@@ -1,0 +1,249 @@
+# Polyglot Studio
+
+A visual opening-book workshop for Polyglot `.bin` books.
+
+The application is a native Rust desktop GUI built with `eframe`/`egui` and the
+`wgpu` renderer. It implements the four book utilities the workflow needs:
+
+| Screen | Equivalent operation |
+| --- | --- |
+| **Make Book** | Compile a PGN archive into a weighted opening book |
+| **Merge Books** | Merge two books with first-book priority |
+| **Dump Book** | Export White/Black lines as readable SAN text |
+| **Info Book** | Count lines, positions, isolated entries and transpositions |
+
+![Polyglot Studio — Make Book screen](assets/screenshot.png)
+
+The UCI adapter and engine-playing features are intentionally out of scope.
+No external `polyglot` binary is required: the book engine is implemented in
+Rust and reads/writes the standard 16-byte Polyglot record format directly.
+
+## Build and run
+
+```sh
+cargo run --release
+```
+
+The first build compiles the `wgpu` stack and takes a few minutes. Debug builds
+are fine for development:
+
+```sh
+cargo run
+```
+
+Requirements: a recent Rust toolchain (the GUI stack requires Rust 1.95 or
+newer) and a working Metal/Vulkan/DX12 graphics backend.
+
+## Features
+
+- Drag-and-drop or native file dialogs for every input and output.
+- Background workers keep the interface responsive on large PGN archives.
+- Live progress, cancellation and a persistent activity log.
+- Sensible presets for opening depth, with full access to Polyglot thresholds.
+- Optional PGN validation and filtering while loading:
+  - minimum Elo for either player, White, or Black,
+  - maximum Elo difference and "both ratings required",
+  - game length in plies, result type, year range and player-name filters.
+- Optional clean PGN export with annotations/variations removed, a seven-tag
+  roster mode, and full-game legality checking.
+- Duplicate-game removal based on starting position plus complete move
+  sequence, keeping the first occurrence.
+- A dry-run PGN check reports kept, filtered, duplicate and invalid games before
+  building.
+- Result summaries with entry counts, file sizes, timings and parser warnings.
+- Dump preview with probabilities, transposition notes and cycle markers.
+- Info screen with line coverage, isolated positions and optional exact pass.
+- Custom dark theme, embedded interface icons and chess-piece branding.
+
+## PGN preparation
+
+The Make Book screen contains a collapsible **PGN check & filters** panel. It
+validates every main-line move with the chess rules engine and can reject games
+before they reach the book compiler. Typical uses:
+
+- keep only games where either player is rated 2000+,
+- require both `WhiteElo` and `BlackElo` tags,
+- limit games to a minimum/maximum number of plies,
+- keep only decisive games or a specific result,
+- restrict to a year range or player name,
+- remove exact duplicate games (same starting position and move sequence;
+  comments, NAGs and variations are ignored),
+- write a cleaned PGN alongside the book.
+
+The cleaned PGN always drops comments, NAGs and variations. With the seven-tag
+option it keeps only the seven roster tags, plus `FEN`, `SetUp` and `Variant`
+when needed to preserve a starting position. A cleaned output always uses
+full-game validation, even if the book depth is smaller.
+
+**Use Check PGN** for a dry run. It reports how many games were read, kept,
+filtered, duplicated and invalid, and writes the cleaned file if an output path
+is set. The same preparation options are applied automatically by **Build
+Polyglot Book**.
+
+All of this is implemented natively. The project does not bundle, copy or require
+the `pgn-extract` or `polyglot` source trees; the source tree is self-contained.
+
+## Book recipe parameters
+
+The **Book recipe** controls which moves are stored and how strongly they are
+weighted.
+
+| Parameter | Meaning |
+| --- | --- |
+| **Maximum plies** | Deepest line stored in the book. One ply is one half-move by White or Black; moves beyond this depth are not written. The UI default is 40. |
+| **Minimum games** | A position/move pair must occur in at least this many games to survive filtering. Default: 3. |
+| **Minimum score** | Result-based threshold. A win contributes 2, a draw 1 and a loss 0 from the mover's perspective. `score = (2 × wins + draws) / (2 × games)`, shown as 0–100%. Moves below the threshold are dropped. Default: 0%. |
+| **Moves** | Include both sides, White only, or Black only. |
+| **Uniform weights** | Store weight 1 for every retained move, so book readers choose moves equally often instead of proportionally to results. |
+| **Strict parsing** | Abort on the first malformed or illegal game. Off by default; otherwise bad games are skipped, counted and sampled in the activity log. |
+| **Depth presets** | Set Maximum plies to 30 (opening), 40 (standard), 60 (deep) or 1024 (full game). |
+| **PGN preparation** | Summary of active filters, cleaning and duplicate removal; configure them in the collapsible panel above. |
+
+Stored weights are the cumulative result score (`2 × wins + draws`) capped to
+16 bits. Readers use them proportionally when selecting a move.
+
+## Project layout
+
+```
+src/
+  main.rs      Window setup, renderer selection and procedural app icon.
+  lib.rs       Library entry point and contributor overview.
+  app.rs       Tabs, forms, background jobs and the four screens.
+  book.rs      Book engine: make, merge, dump, info and PGN preparation.
+  pgn.rs       Streaming PGN tokenizer and game reader.
+  theme.rs     Palette, typography, embedded fonts and reusable frames.
+  widgets.rs   File fields, cards, buttons, badges and metric tiles.
+assets/        Embedded TTF fonts and their FontForge source files.
+licenses/      Third-party license texts.
+examples/
+  export_icon.rs    PNG icon exporter used by the macOS packager.
+scripts/
+  package-macos.sh  Builds the universal .app, zip and DMG.
+tests/
+  book_fidelity.rs   Format and PGN-preparation tests.
+  data/              Small PGNs, reference books and expected text output.
+```
+
+## Adding a tool
+
+The engine has no UI dependencies, which keeps new operations testable without
+a graphics context.
+
+1. Add an options/report pair and a public entry point in `src/book.rs`.
+2. Add a form struct, result field and `start_*` function in `src/app.rs`.
+3. Add a `Tab` variant and its title, subtitle, icon and sidebar entry.
+4. Add the screen method and route it from `PolyglotApp::central`.
+5. Add a fixture test under `tests/` and run `cargo test`.
+
+Long-running work must follow the existing job pattern: validate on the UI
+thread, spawn a worker with cloned paths/options, send `JobEvent` messages
+through a channel, and poll them from `PolyglotApp::poll_job`. Never call
+`egui` from a worker.
+
+## Testing
+
+```sh
+cargo test
+cargo doc --no-deps
+```
+
+The fidelity tests cover:
+
+- Polyglot Zobrist keys and 16-bit move encoding,
+- byte-identical `make-book` output for normal, white-only and uniform books,
+- exact dump output for a single-line book,
+- line-set equivalence for a branching book with a cycle and a transposition,
+- info-book statistics in normal and exact modes,
+- merge priority and skipped-entry counts,
+- PGN rating filters, audit counts, duplicate removal, clean-output annotation
+  removal, and FEN retention in cleaned files.
+
+Dump fixtures are compared without their header path, so the tests are portable
+between machines.
+
+## Limitations
+
+- The UCI adapter, engine playback and configuration-file handling are out of
+  scope by design.
+- The engine targets standard chess and Chess960 positions. Games tagged with
+  other variants are skipped and reported by the tolerant parser.
+- Exact `info-book` explores every legal continuation at book positions. It is
+  intentionally much slower and is fully cancellable.
+- The application does not edit individual book records; use make, merge and
+  dump for the standard workflow.
+- The native PGN checker covers move legality, duplicate removal plus rating,
+  length, result, year and player filters. It does not attempt to reproduce
+  every external PGN tool feature (for example ECO matching or positional
+  duplicate/fuzzy matching).
+
+## License
+
+**AGPL-3.0-or-later.** Copyright (c) 2026 Polyglot Studio contributors.
+See [`LICENSE`](LICENSE) and [`CREDITS.md`](CREDITS.md) for third-party assets
+and dependency notices.
+
+The AGPL choice reflects the combination of GPL-3.0-or-later chess logic
+(`shakmaty`) with Lichess graphics that include an AGPL-3.0-or-later option. The
+source is fully open, and no network service is required to use the desktop app.
+
+## Packaging for users
+
+macOS users can install a compressed app without the source tree or a Rust
+toolchain:
+
+```sh
+./scripts/package-macos.sh
+```
+
+The script builds the release binary, generates the icon, creates a signed
+`.app` bundle, and writes:
+
+```
+dist/Polyglot Studio.app
+dist/Polyglot-Studio-<version>-<arch>.zip
+dist/Polyglot-Studio-<version>-<arch>.dmg
+```
+
+Use `UNIVERSAL=1` to build a universal Apple Silicon + Intel app:
+
+```sh
+UNIVERSAL=1 ./scripts/package-macos.sh
+```
+
+The zip and DMG contain the app plus `LICENSE`, `CREDITS.md` and `INSTALL.txt`.
+All fonts and assets are embedded in the executable, so no `assets/`, Cargo or
+reference source tree is needed at install time.
+
+Pushing a tag such as `v0.1.0` runs the GitHub Actions release workflow, builds
+the universal macOS app, and attaches the zip and DMG to the release.
+
+The bundle is ad-hoc signed, not notarized. On first launch macOS may require
+right-click → Open. `INSTALL.txt` also documents the quarantine removal command.
+
+For Linux/Windows, `cargo build --release` produces a single executable; a
+packaging helper for other bundle formats can be added without changing the
+application.
+
+## Credits
+
+See [`CREDITS.md`](CREDITS.md) for graphics, font and dependency credits, and
+[`licenses/`](licenses/) for the corresponding license texts. This project is
+not affiliated with Lichess, Polyglot or pgn-extract.
+
+## Contributing
+
+See [`CONTRIBUTING.md`](CONTRIBUTING.md) for build checks, architecture and the
+rules for adding screens, filters or assets. CI runs formatting, clippy, tests,
+docs and a release build on macOS.
+
+## Notes
+
+- Books use big-endian keys, 16-bit moves and 16-byte records.
+- `make-book` scores are computed from the mover's perspective: win = 2,
+  draw = 1, loss = 0, then filtered by the configured thresholds.
+- Malformed games are skipped by default and reported in the activity log;
+  strict mode aborts on the first bad game.
+- `dump-book` and exact `info-book` traverse a possibly large graph. Both are
+  cancellable and the dump screen has a line limit for safety.
+- The two embedded TTF files live in `assets/` and are registered in
+  `src/theme.rs` as the `icons` and `chess` font families.

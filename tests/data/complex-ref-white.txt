@@ -1,0 +1,6 @@
+Dump of "tests/data/complex-ref.bin" for white.
+1: 1. e4{57%} c5 2. Nf3{100%} d6 3. d4{100%} cxd4 4. Nxd4{100%} Nf6 5. Nc3{100%} 
+2: 1. e4{57%} e5 2. Nf3{100%} Nc6 3. Bb5{100%} a6 4. Ba4{100%} Nf6 5. O-O{100%} Be7 6. Re1{100%} b5 7. Bb3{100%} 
+3: 1. Nf3{29%} Nc6 2. e4{100%} e5 {trans: line=2, ply=4}
+4: 1. Nf3{29%} Nf6 2. Ng1{100%} Ng8 {cycle: ply=0}
+5: 1. d4{14%} d5 2. c4{100%} e6 3. Nc3{100%} Nf6 4. Bg5{100%} 

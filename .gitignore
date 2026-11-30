@@ -1,0 +1,10 @@
+/target
+/dist
+/docs
+**/*.rs.bk
+.DS_Store
+
+# Local reference material / large working files that are not part of the app.
+/polyglot-master
+/pgn-extract-main
+/TopGames2026.pgn

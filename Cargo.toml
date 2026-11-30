@@ -1,0 +1,27 @@
+[package]
+name = "polyglot-studio"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+authors = ["Polyglot Studio contributors"]
+description = "A visual opening-book workshop for Polyglot books"
+license = "AGPL-3.0-or-later"
+readme = "README.md"
+keywords = ["chess", "opening-book", "polyglot", "pgn", "egui"]
+categories = ["games", "gui"]
+
+[dependencies]
+ahash = "0.8"
+anyhow = "1"
+eframe = "0.37"
+egui = "0.37"
+rfd = "0.17"
+shakmaty = "0.30.2"
+
+[dev-dependencies]
+png = "0.18"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

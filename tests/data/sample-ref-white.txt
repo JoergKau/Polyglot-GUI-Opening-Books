@@ -1,0 +1,2 @@
+Dump of "tests/data/sample-ref.bin" for white.
+1: 1. e4{100%} e5 2. Nf3{100%} Nc6 3. Bb5{100%} a6 4. Ba4{100%} Nf6 5. O-O{100%} 
