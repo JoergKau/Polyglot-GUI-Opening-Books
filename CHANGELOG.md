@@ -1,8 +1,18 @@
 # Changelog
 
+## 0.1.1 — 2026-11-30
+
+First packaged macOS release.
+
+- Universal Apple Silicon + Intel `.app`, zip and DMG.
+- macOS packaging script and GitHub Actions release workflow.
+- README screenshot and Book recipe parameter documentation.
+- Duplicate-game detection plus native PGN filters, cleaning and validation
+  (first included in the 0.1.0 source release).
+
 ## 0.1.0 — 2026-11-30
 
-Initial public release.
+Initial source release.
 
 - Four GUI utilities: make-book, merge-book, dump-book and info-book.
 - Native Rust Polyglot book engine with byte-level compatibility tests.
