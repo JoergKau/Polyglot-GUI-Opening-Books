@@ -32,7 +32,20 @@ cargo run
 ```
 
 Requirements: a recent Rust toolchain (the GUI stack requires Rust 1.95 or
-newer) and a working Metal/Vulkan/DX12 graphics backend.
+newer) and a working Metal/Vulkan/DX12 graphics backend. The app builds and
+runs natively on macOS, Linux and Windows. On Linux, install the usual winit
+development packages once (Debian/Ubuntu):
+
+```sh
+sudo apt-get install libxkbcommon-dev libwayland-dev libx11-dev libxi-dev \
+  libxcursor-dev libxrandr-dev libxinerama-dev libfontconfig1-dev \
+  libgl1-mesa-dev libvulkan-dev
+```
+
+On Linux, a Vulkan or OpenGL driver is required at runtime, and native file
+dialogs use `xdg-desktop-portal`, which is normally provided by the desktop
+environment. On Windows, a DirectX 12 or Vulkan capable graphics adapter is
+required; native file dialogs use the standard Windows common dialogs.
 
 ## Features
 
@@ -116,9 +129,12 @@ src/
 assets/        Embedded TTF fonts and their FontForge source files.
 licenses/      Third-party license texts.
 examples/
-  export_icon.rs    PNG icon exporter used by the macOS packager.
+  export_icon.rs      PNG/ICO icon exporter used by the packaging scripts.
 scripts/
-  package-macos.sh  Builds the universal .app, zip and DMG.
+  package-macos.sh    Builds the universal .app, zip and DMG.
+  package-linux.sh    Builds the Linux tar.gz, .deb and checksums.
+  package-windows.ps1 Builds the Windows portable zip and checksum.
+  package-windows.cmd Double-click wrapper for the PowerShell script.
 tests/
   book_fidelity.rs   Format and PGN-preparation tests.
   data/              Small PGNs, reference books and expected text output.
@@ -200,8 +216,9 @@ The script builds the release binary, generates the icon, creates a signed
 
 ```
 dist/Polyglot Studio.app
-dist/Polyglot-Studio-<version>-<arch>.zip
-dist/Polyglot-Studio-<version>-<arch>.dmg
+dist/Polyglot-Studio-<version>-macos.zip
+dist/Polyglot-Studio-<version>-macos.dmg
+dist/Polyglot-Studio-<version>-macos.sha256
 ```
 
 Use `UNIVERSAL=1` to build a universal Apple Silicon + Intel app:
@@ -214,15 +231,67 @@ The zip and DMG contain the app plus `LICENSE`, `CREDITS.md` and `INSTALL.txt`.
 All fonts and assets are embedded in the executable, so no `assets/`, Cargo or
 reference source tree is needed at install time.
 
-Pushing a tag such as `v0.1.0` runs the GitHub Actions release workflow, builds
-the universal macOS app, and attaches the zip and DMG to the release.
+On Linux, the packaging script builds a relocatable archive and a Debian
+package, including a desktop entry and themed icon:
 
-The bundle is ad-hoc signed, not notarized. On first launch macOS may require
-right-click → Open. `INSTALL.txt` also documents the quarantine removal command.
+```sh
+./scripts/package-linux.sh
+```
 
-For Linux/Windows, `cargo build --release` produces a single executable; a
-packaging helper for other bundle formats can be added without changing the
-application.
+It writes:
+
+```
+dist/Polyglot-Studio-<version>-linux-<arch>.tar.gz
+dist/polyglot-studio_<version>_<deb-arch>.deb
+dist/Polyglot-Studio-<version>-linux-<arch>.sha256
+```
+
+`<arch>` is `x86_64`, `aarch64` or `armv7`; the `.deb` uses `amd64`, `arm64`
+or `armhf`. The tarball contains the binary, `polyglot-studio.desktop`, the
+512×512 icon, `LICENSE`, `CREDITS.md` and `INSTALL.txt`. Run it directly with
+`./polyglot-studio`, or copy the files into `~/.local` as described in
+`INSTALL.txt`. The `.deb` installs to `/usr/bin` with the launcher and icon
+registered system-wide.
+
+The Debian package is skipped automatically when `dpkg-deb` is unavailable;
+set `NO_DEB=1` to skip it explicitly. `SKIP_BUILD=1` reuses an existing
+`target/release/polyglot-studio` when you only need to re-stage the archives.
+
+On Windows, the PowerShell script builds a portable release archive and its
+checksum:
+
+```powershell
+.\scripts\package-windows.ps1
+```
+
+You can also double-click `scripts\package-windows.cmd`, which bypasses the
+local PowerShell execution policy. It writes:
+
+```
+dist/Polyglot-Studio-<version>-windows-<arch>.zip
+dist/Polyglot-Studio-<version>-windows-<arch>.sha256
+```
+
+`<arch>` is `x86_64`, `aarch64` or `i686`. The zip contains the standalone
+`polyglot-studio.exe`, `.ico` and PNG application icons, `LICENSE`, `CREDITS.md`
+and `INSTALL.txt`. Extract it and run the executable; no installer, source tree
+or Rust toolchain is needed. Release builds link the static MSVC runtime so the
+Visual C++ Redistributable is not required either.
+
+Pass `-SkipBuild` (or set `SKIP_BUILD=1`) to reuse an existing
+`target\release\polyglot-studio.exe`. Pass `-NoStaticCrt` to link the MSVC
+runtime DLL instead of the static CRT.
+
+Pushing a tag such as `v0.1.0` runs the GitHub Actions release workflow. It
+builds the universal macOS app, the Linux x86_64 archives and the Windows
+x86_64 archive, and attaches all of them, plus checksums, to the release.
+
+The macOS bundle is ad-hoc signed, not notarized. On first launch macOS may
+require right-click → Open. `INSTALL.txt` also documents the quarantine removal
+command.
+
+The Windows executable is not code-signed, so SmartScreen may show a warning on
+first launch. `INSTALL.txt` documents the portable workflow for the zip.
 
 ## Credits
 
@@ -234,7 +303,7 @@ not affiliated with Lichess, Polyglot or pgn-extract.
 
 See [`CONTRIBUTING.md`](CONTRIBUTING.md) for build checks, architecture and the
 rules for adding screens, filters or assets. CI runs formatting, clippy, tests,
-docs and a release build on macOS.
+docs and a release build on macOS, Linux and Windows.
 
 ## Notes
 

@@ -15,6 +15,31 @@ cargo doc --no-deps
 The GUI requires a working Metal, Vulkan, DX12 or OpenGL backend. The first
 release build compiles the `wgpu` stack and takes a few minutes.
 
+On Linux, install the winit build dependencies first (Debian/Ubuntu):
+
+```sh
+sudo apt-get install libxkbcommon-dev libwayland-dev libx11-dev libxi-dev \
+  libxcursor-dev libxrandr-dev libxinerama-dev libfontconfig1-dev \
+  libgl1-mesa-dev libvulkan-dev
+```
+
+On Windows, use the stable MSVC toolchain (`rustup default stable-msvc`) from
+PowerShell; no additional system packages are required. The release binary is
+a GUI-subsystem executable, so debug builds keep a console for diagnostics.
+
+## Packaging
+
+- `scripts/package-macos.sh` builds the universal `.app`, zip and DMG.
+- `scripts/package-linux.sh` builds the Linux tar.gz and `.deb` (plus a
+  SHA-256 checksum file). It skips the `.deb` when `dpkg-deb` is unavailable.
+- `scripts/package-windows.ps1` builds the Windows portable zip and SHA-256
+  checksum. `scripts/package-windows.cmd` is a double-click wrapper. The release
+  build links the static MSVC runtime by default.
+
+All scripts embed the application assets, so the produced archives are
+self-contained. Keep their `INSTALL.txt` texts and release-workflow artifact
+lists in sync when adding files to a package.
+
 ## Project layout
 
 ```

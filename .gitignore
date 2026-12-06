@@ -4,6 +4,10 @@
 **/*.rs.bk
 .DS_Store
 
+# AppleDouble metadata files created when the tree is copied through a
+# non-native filesystem. They are not part of the project.
+._*
+
 # Local reference material / large working files that are not part of the app.
 /polyglot-master
 /pgn-extract-main

@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  check:
+  macos:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -24,3 +24,52 @@ jobs:
         run: cargo doc --no-deps --locked
       - name: Release build
         run: cargo build --release --locked
+
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev \
+            libxcursor-dev libxrandr-dev libxinerama-dev \
+            libfontconfig1-dev libgl1-mesa-dev libvulkan-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Docs
+        run: cargo doc --no-deps --locked
+      - name: Release build
+        run: cargo build --release --locked
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Format
+        run: cargo fmt --check
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Tests
+        run: cargo test --locked
+      - name: Docs
+        run: cargo doc --no-deps --locked
+      - name: Release build
+        run: cargo build --release --locked
+      - name: Package smoke test
+        run: pwsh -NoProfile -File ./scripts/package-windows.ps1 -SkipBuild

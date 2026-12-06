@@ -10,15 +10,10 @@ permissions:
   contents: write
 
 jobs:
-  macos:
-    runs-on: macos-latest
-    timeout-minutes: 60
+  verify:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin, x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
       - name: Check tag matches Cargo.toml
         if: startsWith(github.ref, 'refs/tags/')
         run: |
@@ -27,6 +22,17 @@ jobs:
             echo "error: tag $GITHUB_REF_NAME does not match v$VERSION"
             exit 1
           }
+
+  macos:
+    needs: verify
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
       - name: Tests
         run: cargo test --locked
       - name: Package universal macOS app
@@ -38,19 +44,113 @@ jobs:
           path: |
             dist/*.zip
             dist/*.dmg
+            dist/*.sha256
           if-no-files-found: error
+
+  linux:
+    needs: verify
+    # Build on the oldest supported runner so the glibc baseline stays
+    # compatible with older distributions.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux GUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev \
+            libxcursor-dev libxrandr-dev libxinerama-dev \
+            libfontconfig1-dev libgl1-mesa-dev libvulkan-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --locked
+      - name: Package Linux archives
+        run: ./scripts/package-linux.sh
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: polyglot-studio-linux
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.sha256
+          if-no-files-found: error
+
+  windows:
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Tests
+        run: cargo test --locked
+      - name: Package Windows archive
+        run: pwsh -NoProfile -File ./scripts/package-windows.ps1
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: polyglot-studio-windows
+          path: |
+            dist/*-windows-*.zip
+            dist/*-windows-*.sha256
+          if-no-files-found: error
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs:
+      - macos
+      - linux
+      - windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: polyglot-studio-*
+          merge-multiple: true
+          path: dist
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/*.zip
             dist/*.dmg
+            dist/*.tar.gz
+            dist/*.deb
+            dist/*.sha256
           body: |
-            macOS universal build for Apple Silicon and Intel.
+            Desktop builds for macOS, Linux and Windows.
+
+            **macOS** — universal app for Apple Silicon and Intel:
+
+            - `Polyglot-Studio-<version>-macos.dmg`
+            - `Polyglot-Studio-<version>-macos.zip`
+            - `Polyglot-Studio-<version>-macos.sha256`
 
             The app is ad-hoc signed but not notarized. On first launch,
             right-click **Polyglot Studio.app** and choose **Open**. See
             `INSTALL.txt` inside the archive for the quarantine workaround.
+
+            **Linux** — x86_64 tarball and Debian package:
+
+            - `Polyglot-Studio-<version>-linux-x86_64.tar.gz`
+            - `polyglot-studio_<version>_amd64.deb`
+
+            The tarball runs without installation. See `INSTALL.txt` inside
+            the archive. A Vulkan or OpenGL driver is required, and native file
+            dialogs use `xdg-desktop-portal`.
+
+            **Windows** — x86_64 portable archive:
+
+            - `Polyglot-Studio-<version>-windows-x86_64.zip`
+
+            Extract the zip and run `polyglot-studio.exe`. It is self-contained
+            and links the static MSVC runtime, so no installer or Visual C++
+            Redistributable is required. See `INSTALL.txt` inside the archive.
+            A DirectX 12 or Vulkan capable adapter is required.
 
             License: AGPL-3.0-or-later. See `LICENSE` and `CREDITS.md`.

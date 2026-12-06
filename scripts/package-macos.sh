@@ -28,8 +28,9 @@ APP="$DIST/$APP_NAME.app"
 STAGE="$DIST/stage"
 ICON_PNG="$DIST/AppIcon-1024.png"
 ICONSET="$DIST/AppIcon.iconset"
-ZIP="$DIST/Polyglot-Studio-$VERSION-$ARCH.zip"
-DMG="$DIST/Polyglot-Studio-$VERSION-$ARCH.dmg"
+ZIP="$DIST/Polyglot-Studio-$VERSION-macos.zip"
+DMG="$DIST/Polyglot-Studio-$VERSION-macos.dmg"
+SHA="$DIST/Polyglot-Studio-$VERSION-macos.sha256"
 
 rm -rf "$DIST"
 mkdir -p "$DIST"
@@ -55,7 +56,7 @@ else
 fi
 
 echo "==> Preparing app bundle"
-rm -rf "$APP" "$STAGE" "$ICONSET" "$ZIP" "$DMG"
+rm -rf "$APP" "$STAGE" "$ICONSET" "$ZIP" "$DMG" "$SHA"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/polyglot-studio"
 chmod 755 "$APP/Contents/MacOS/polyglot-studio"
@@ -126,7 +127,7 @@ mkdir -p "$STAGE"
 cp -R "$APP" "$STAGE/"
 cp LICENSE CREDITS.md "$STAGE/"
 cat > "$STAGE/INSTALL.txt" <<EOF
-Polyglot Studio $VERSION ($ARCH)
+Polyglot Studio $VERSION (macOS $ARCH)
 
 Install:
   1. Drag "Polyglot Studio.app" into /Applications.
@@ -150,6 +151,15 @@ if command -v hdiutil >/dev/null 2>&1; then
   hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 fi
 
+echo "==> Writing checksums"
+(
+  cd "$DIST"
+  shasum -a 256 "$(basename "$ZIP")" > "$(basename "$SHA")"
+  if [[ -f "$DMG" ]]; then
+    shasum -a 256 "$(basename "$DMG")" >> "$(basename "$SHA")"
+  fi
+)
+
 rm -rf "$STAGE"
 
 echo
@@ -159,5 +169,6 @@ echo "  $ZIP"
 if [[ -f "$DMG" ]]; then
   echo "  $DMG"
 fi
+echo "  $SHA"
 echo
 echo "Note: the app is ad-hoc signed, not notarized. See INSTALL.txt in the archives."

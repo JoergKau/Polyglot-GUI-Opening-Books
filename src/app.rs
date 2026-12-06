@@ -1174,9 +1174,7 @@ impl PolyglotApp {
         match self.tab {
             Tab::Make => {
                 self.make.pgn = display.clone();
-                if self.make.output.trim().is_empty() {
-                    self.make.output = derive_bin(&display);
-                }
+                self.make.output = derive_bin(&display);
             }
             Tab::Merge => {
                 if self.merge.in1.trim().is_empty() {
@@ -1634,9 +1632,7 @@ impl PolyglotApp {
                 form.audit_result = None;
                 form.result = None;
                 form.output_path = None;
-                if form.output.trim().is_empty() {
-                    form.output = derive_bin(&form.pgn);
-                }
+                form.output = derive_bin(&form.pgn);
             }
             ui.add_space(2.0);
             let output_changed = widgets::file_field(
@@ -3230,9 +3226,10 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        // Explorer expects the /select, switch and the path as one argument;
+        // passing them separately selects nothing on most Windows versions.
         std::process::Command::new("explorer")
-            .arg("/select,")
-            .arg(path)
+            .arg(format!("/select,{}", path.display()))
             .spawn()
             .map(|_| ())
             .map_err(|error| format!("Could not open Explorer: {error}"))
