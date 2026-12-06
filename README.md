@@ -284,7 +284,7 @@ runtime DLL instead of the static CRT.
 
 Pushing a tag such as `v0.1.0` runs the GitHub Actions release workflow. It
 builds the universal macOS app, the Linux x86_64 archives and the Windows
-x86_64 archive, and attaches all of them, plus checksums, to the release.
+x86_64 archive, and attaches the compressed packages to the release.
 
 The macOS bundle is ad-hoc signed, not notarized. On first launch macOS may
 require right-click → Open. `INSTALL.txt` also documents the quarantine removal

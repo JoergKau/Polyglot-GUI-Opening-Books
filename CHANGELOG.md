@@ -14,7 +14,7 @@ Linux and Windows desktop support.
   x86_64 archives next to the universal macOS app, and CI checks macOS, Linux
   and Windows.
 - macOS release archives are named `Polyglot-Studio-<version>-macos.zip` /
-  `.dmg` and ship with a matching `.sha256` checksum.
+  `.dmg` and emit a matching local `.sha256` checksum.
 - The Linux window uses the `polyglot-studio` app id so Wayland and X11 group
   it with its launcher and icon.
 - "Show in Explorer" now passes the Windows `explorer /select,<path>` switch

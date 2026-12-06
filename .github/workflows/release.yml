@@ -121,7 +121,6 @@ jobs:
             dist/*.dmg
             dist/*.tar.gz
             dist/*.deb
-            dist/*.sha256
           body: |
             Desktop builds for macOS, Linux and Windows.
 
