@@ -8,8 +8,8 @@
 //! tokens from [`crate::theme`]. This keeps screens declarative and makes new
 //! controls easy to test visually in isolation.
 //!
-//! The most important control is [`file_field`]: it provides drag-and-drop,
-//! browse/save dialogs, a clear button and keyboard-friendly hit areas. Reuse it
+//! The most important control is [`file_field`]: it provides
+//! browse/save dialogs, a clear button and roomy hit areas. Reuse it
 //! for every path input so behaviour stays consistent.
 
 use std::path::{Path, PathBuf};
@@ -48,8 +48,8 @@ impl FileKind {
 
     pub fn hint(self) -> &'static str {
         match self {
-            FileKind::Pgn => "Drop a PGN file here, or click to browse",
-            FileKind::Book => "Drop a Polyglot .bin book here, or click to browse",
+            FileKind::Pgn => "Drop a PGN file into the window, or click to browse",
+            FileKind::Book => "Drop a Polyglot .bin book into the window, or click to browse",
             FileKind::Text => "Choose an output text file",
         }
     }
@@ -99,11 +99,110 @@ fn choose_file(kind: FileKind, mode: FieldMode, current: Option<&Path>) -> Optio
     }
 }
 
-/// A roomy file field that supports browsing, drag-and-drop and clearing.
+/// Opens a dialog that accepts several existing files.
+pub fn choose_files(kind: FileKind) -> Vec<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter(kind.filter_name(), &[kind.extension()])
+        .pick_files()
+        .unwrap_or_default()
+}
+
+/// Opens a dialog that chooses a folder.
+pub fn choose_folder() -> Option<PathBuf> {
+    rfd::FileDialog::new().pick_folder()
+}
+
+/// Large clickable area shown instead of an empty path list.
+pub fn empty_list(ui: &mut egui::Ui, kind: FileKind, text: &str) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), Sense::click());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(11),
+        if response.hovered() {
+            theme::CARD_HOVER
+        } else {
+            theme::INPUT
+        },
+        Stroke::new(1.0, theme::BORDER),
+        StrokeKind::Inside,
+    );
+    draw_file_icon(
+        painter,
+        Pos2::new(rect.left() + 24.0, rect.center().y),
+        kind,
+    );
+    painter.text(
+        Pos2::new(rect.left() + 48.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(12.5),
+        theme::MUTED,
+    );
+    response
+}
+
+/// One entry of a path list. `extra` adds controls in front of the remove
+/// button, from right to left. Returns `true` if the entry should be removed.
+pub fn path_row(
+    ui: &mut egui::Ui,
+    path: &Path,
+    folder: bool,
+    extra: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut remove = false;
+    egui::Frame::new()
+        .fill(theme::INPUT)
+        .stroke(Stroke::new(1.0, theme::BORDER))
+        .corner_radius(CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(12, 6))
+        .show(ui, |ui| {
+            let size = Vec2::new(ui.available_width(), 24.0);
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                remove = ui
+                    .add(egui::Button::new(RichText::new("×").size(15.0)).frame(false))
+                    .on_hover_text("Remove from the list")
+                    .clicked();
+                extra(ui);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let name = path.file_name().unwrap_or(path.as_os_str());
+                    let mut text = name.to_string_lossy().into_owned();
+                    if folder {
+                        text.push_str(" (folder)");
+                    }
+                    ui.label(RichText::new(text).size(13.0).color(theme::TEXT));
+                    let parent = path.parent().unwrap_or(path).display().to_string();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(compact_path(&parent))
+                                .size(11.0)
+                                .color(theme::MUTED),
+                        )
+                        .truncate(),
+                    );
+                });
+            });
+        });
+    remove
+}
+
+/// Small neutral button for secondary actions inside a card.
+pub fn small_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(RichText::new(text).size(12.0).color(theme::TEXT))
+            .fill(theme::INPUT)
+            .stroke(Stroke::new(1.0, theme::BORDER))
+            .corner_radius(8),
+    )
+}
+
+/// A roomy file field that supports browsing and clearing.
 ///
-/// `pending_drop` is shared between all fields on the active screen. A field
-/// consumes the dropped path only when the pointer is inside its rectangle;
-/// the screen's fallback then routes an unmatched drop to its primary input.
+/// Dropped files are not handled here: the window system does not report where
+/// a file was dropped, so the application assigns them by type instead.
 ///
 /// Returns `true` when the path changed during this frame.
 pub fn file_field(
@@ -112,7 +211,6 @@ pub fn file_field(
     path: &mut String,
     kind: FileKind,
     mode: FieldMode,
-    pending_drop: &mut Option<PathBuf>,
 ) -> bool {
     let mut changed = false;
     if !label.is_empty() {
@@ -121,25 +219,13 @@ pub fn file_field(
 
     let width = ui.available_width();
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 52.0), Sense::click());
-    let drop_hovered = pending_drop.is_some() && ui.rect_contains_pointer(rect);
 
-    if drop_hovered {
-        if let Some(dropped) = pending_drop.take() {
-            *path = dropped.display().to_string();
-            changed = true;
-        }
-    }
-
-    let fill = if drop_hovered {
-        theme::ACCENT_SOFT
-    } else if response.hovered() {
+    let fill = if response.hovered() {
         theme::CARD_HOVER
     } else {
         theme::INPUT
     };
-    let border = if drop_hovered {
-        theme::ACCENT
-    } else if response.hovered() {
+    let border = if response.hovered() {
         Color32::from_rgb(68, 77, 97)
     } else {
         theme::BORDER

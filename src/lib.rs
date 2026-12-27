@@ -19,7 +19,9 @@
 
 pub mod app;
 pub mod book;
+mod explorer;
 pub mod icon;
+mod output;
 pub mod pgn;
 pub mod theme;
 pub mod widgets;

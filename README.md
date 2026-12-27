@@ -3,14 +3,18 @@
 A visual opening-book workshop for Polyglot `.bin` books.
 
 The application is a native Rust desktop GUI built with `eframe`/`egui` and the
-`wgpu` renderer. It implements the four book utilities the workflow needs:
+`wgpu` renderer. It implements the four classic book utilities and adds an
+interactive explorer:
 
 | Screen | Equivalent operation |
 | --- | --- |
-| **Make Book** | Compile a PGN archive into a weighted opening book |
-| **Merge Books** | Merge two books with first-book priority |
+| **Make Book** | Compile PGN files and folders into a weighted opening book |
+| **Merge Books** | Merge two or more books by priority, sum or share |
 | **Dump Book** | Export White/Black lines as readable SAN text |
 | **Info Book** | Count lines, positions, isolated entries and transpositions |
+| **Explore Book** | Play through a book on a board (no Polyglot equivalent) |
+
+![Polyglot Studio — Explore Book screen](assets/screenshot-explore.png)
 
 ![Polyglot Studio — Make Book screen](assets/screenshot.png)
 
@@ -49,9 +53,13 @@ required; native file dialogs use the standard Windows common dialogs.
 
 ## Features
 
-- Drag-and-drop or native file dialogs for every input and output.
+- Native file dialogs for every input and output. Input files can also be dropped
+  anywhere into the window. Make Book accepts several PGN files and folders, Merge
+  Books any number of books.
 - Background workers keep the interface responsive on large PGN archives.
-- Live progress, cancellation and a persistent activity log.
+- Live progress with percentage and estimated time left, cancellation and a
+  persistent activity log.
+- Book explorer with a clickable board, move percentages and FEN input.
 - Sensible presets for opening depth, with full access to Polyglot thresholds.
 - Optional PGN validation and filtering while loading:
   - minimum Elo for either player, White, or Black,
@@ -63,10 +71,51 @@ required; native file dialogs use the standard Windows common dialogs.
   sequence, keeping the first occurrence.
 - A dry-run PGN check reports kept, filtered, duplicate and invalid games before
   building.
+- Existing files are never replaced without asking, and only after the operation
+  has succeeded. Cancelled or failed jobs leave them untouched.
 - Result summaries with entry counts, file sizes, timings and parser warnings.
 - Dump preview with probabilities, transposition notes and cycle markers.
 - Info screen with line coverage, isolated positions and optional exact pass.
 - Custom dark theme, embedded interface icons and chess-piece branding.
+
+## Exploring a book
+
+**Explore Book** shows a position and everything the book stores for it, sorted by
+weight. The percentage is the probability with which a book reader picks the move;
+`end` marks moves after which the book has no reply. Arrows show the strongest
+moves on the board.
+
+- Click a move in the list, or a piece and then its target square. Moves that are
+  not in the book can be played as well. A promotion uses the piece that the book
+  prefers, otherwise a queen.
+- Step through the line with the buttons, by clicking a move of the line, or with
+  the Left, Right, Home and End keys. `F` flips the board.
+- Paste a FEN and press Enter to start from any standard or Chess960 position;
+  **Copy** copies the current one.
+
+Opening another book keeps the position, which makes it easy to compare books. The
+explorer only reads; it never changes a book.
+
+## Several PGN files
+
+Make Book treats all sources in its list as one archive. Folders are searched for
+`.pgn` files including subfolders, in alphabetical order; hidden files and linked
+folders are ignored, and a file that is reachable twice is read once. Thresholds,
+filters and duplicate removal apply to all files together.
+
+## Merge rules
+
+Positions that only one book knows are always copied unchanged. For positions
+found in several books, choose one of these rules:
+
+| Rule | Effect |
+| --- | --- |
+| **First book wins** | The topmost book provides all moves. This is what `polyglot merge-book` does. |
+| **Add weights** | Weights of equal moves are added. Best for books built with the same settings, for example from parts of one archive. |
+| **Blend by share** | Move probabilities are averaged according to the share of each book, no matter how large its weights are. With shares 3 and 1, the first book has three times the influence. |
+
+Adding weights is not identical to building one book from all PGNs, because the
+"Minimum games" and "Minimum score" thresholds were already applied to each book.
 
 ## PGN preparation
 
@@ -87,6 +136,12 @@ The cleaned PGN always drops comments, NAGs and variations. With the seven-tag
 option it keeps only the seven roster tags, plus `FEN`, `SetUp` and `Variant`
 when needed to preserve a starting position. A cleaned output always uses
 full-game validation, even if the book depth is smaller.
+
+The file is written as UTF-8 with standard SAN and one of the four PGN results.
+Input may be UTF-8 or Latin-1/Windows-1252. Spellings such as `0-0`, `e8Q`,
+`exd6 e.p.` or `1/2` are understood and normalised. If the `Result` tag is
+missing or invalid, the result written after the moves is used, both for the
+cleaned PGN and for the book weights.
 
 **Use Check PGN** for a dry run. It reports how many games were read, kept,
 filtered, duplicated and invalid, and writes the cleaned file if an output path
@@ -112,8 +167,14 @@ weighted.
 | **Depth presets** | Set Maximum plies to 30 (opening), 40 (standard), 60 (deep) or 1024 (full game). |
 | **PGN preparation** | Summary of active filters, cleaning and duplicate removal; configure them in the collapsible panel above. |
 
-Stored weights are the cumulative result score (`2 × wins + draws`) capped to
-16 bits. Readers use them proportionally when selecting a move.
+Stored weights are the cumulative result score (`2 × wins + draws`). If a score
+in a position exceeds the 16-bit limit of the format, all weights of that
+position are scaled down by the same factor. Readers use them proportionally
+when selecting a move.
+
+Game counts are exact for any archive size. The original Polyglot halves the
+statistics of a position once a move reaches 16,384 games, so books from very
+large archives differ from its output; smaller books are byte-identical.
 
 ## Project layout
 
@@ -121,12 +182,14 @@ Stored weights are the cumulative result score (`2 × wins + draws`) capped to
 src/
   main.rs      Window setup, renderer selection and procedural app icon.
   lib.rs       Library entry point and contributor overview.
-  app.rs       Tabs, forms, background jobs and the four screens.
+  app.rs       Tabs, forms, background jobs and the tool screens.
   book.rs      Book engine: make, merge, dump, info and PGN preparation.
+  explorer.rs  Board, move list and navigation of the explorer screen.
+  output.rs    Atomic output files and file-identity checks.
   pgn.rs       Streaming PGN tokenizer and game reader.
   theme.rs     Palette, typography, embedded fonts and reusable frames.
   widgets.rs   File fields, cards, buttons, badges and metric tiles.
-assets/        Embedded TTF fonts and their FontForge source files.
+assets/        Embedded TTF fonts, FontForge sources and README screenshots.
 licenses/      Third-party license texts.
 examples/
   export_icon.rs      PNG/ICO icon exporter used by the packaging scripts.
@@ -137,6 +200,8 @@ scripts/
   package-windows.cmd Double-click wrapper for the PowerShell script.
 tests/
   book_fidelity.rs   Format and PGN-preparation tests.
+  features.rs        PGN lists, progress, merge rules and book lookup.
+  robustness.rs      Damaged input and safety of existing files.
   data/              Small PGNs, reference books and expected text output.
 ```
 
@@ -173,6 +238,11 @@ The fidelity tests cover:
 - merge priority and skipped-entry counts,
 - PGN rating filters, audit counts, duplicate removal, clean-output annotation
   removal, and FEN retention in cleaned files.
+
+`tests/features.rs` covers PGN lists and folders, progress totals, the merge rules,
+book lookup and FEN input. `tests/robustness.rs` and the unit tests in `src/` cover damaged games and book
+headers, protection of the source PGN, overwrite confirmation, cancelled jobs and
+recovery from a crashed worker.
 
 Dump fixtures are compared without their header path, so the tests are portable
 between machines.
@@ -282,7 +352,7 @@ Pass `-SkipBuild` (or set `SKIP_BUILD=1`) to reuse an existing
 `target\release\polyglot-studio.exe`. Pass `-NoStaticCrt` to link the MSVC
 runtime DLL instead of the static CRT.
 
-Pushing a tag such as `v0.1.0` runs the GitHub Actions release workflow. It
+Pushing a tag such as `v0.2.0` runs the GitHub Actions release workflow. It
 builds the universal macOS app, the Linux x86_64 archives and the Windows
 x86_64 archive, and attaches the compressed packages to the release.
 
@@ -311,8 +381,9 @@ docs and a release build on macOS, Linux and Windows.
 - `make-book` scores are computed from the mover's perspective: win = 2,
   draw = 1, loss = 0, then filtered by the configured thresholds.
 - Malformed games are skipped by default and reported in the activity log;
-  strict mode aborts on the first bad game.
+  strict mode aborts on the first bad game. Broken tags, unclosed comments or
+  variations and unknown characters only affect the game they occur in.
 - `dump-book` and exact `info-book` traverse a possibly large graph. Both are
   cancellable and the dump screen has a line limit for safety.
-- The two embedded TTF files live in `assets/` and are registered in
-  `src/theme.rs` as the `icons` and `chess` font families.
+- The embedded TTF files live in `assets/` and are registered in `src/theme.rs` as
+  the `icons`, `chess` and `pieces` font families.

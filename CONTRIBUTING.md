@@ -46,13 +46,16 @@ lists in sync when adding files to a package.
 src/
   main.rs      Window creation, wgpu renderer, procedural app icon.
   lib.rs       Library entry point and contributor overview.
-  app.rs       Tabs, forms, background jobs and all four screens.
+  app.rs       Tabs, forms, background jobs and the tool screens.
+  explorer.rs  Board, move list and navigation of the explorer screen.
   book.rs      Book engine and native PGN validation/filter/dedup pipeline.
+  output.rs    Atomic output files and file-identity checks.
   pgn.rs       Streaming PGN tokenizer and game reader.
   theme.rs     Palette, typography, embedded fonts and card frames.
   widgets.rs   File fields, buttons, cards, badges and metric tiles.
 tests/
   book_fidelity.rs   Format and PGN-preparation tests.
+  robustness.rs      Damaged input and safety of existing files.
   data/              Small PGN fixtures and Polyglot reference outputs.
 ```
 
@@ -70,6 +73,10 @@ Follow the existing worker pattern for long operations: validate on the UI
 thread, spawn a worker with cloned paths/options, send `JobEvent` messages
 through a channel, and drain them in `PolyglotApp::poll_job`. Never call `egui`
 from a worker thread.
+
+Write results through `OutputFile` in `src/output.rs`, compare paths with
+`same_file`, and call `needs_overwrite_consent` before starting a job that writes
+a file.
 
 ## PGN preparation rules
 

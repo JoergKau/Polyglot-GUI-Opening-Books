@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
 use polyglot_studio::book::{
-    self, book_key, encode_move, ColorFilter, DumpOptions, InfoOptions, MakeOptions,
-    PgnAuditOptions, PgnFilter,
+    self, book_key, encode_move, ColorFilter, DumpOptions, InfoOptions, MakeOptions, MergeInput,
+    MergeMode, MergeOptions, PgnAuditOptions, PgnFilter,
 };
 
 fn data_path(name: &str) -> PathBuf {
@@ -128,7 +128,7 @@ fn make_book_matches_reference_bytes() {
     let directory = temp_path("default");
     let output = directory.join("book.bin");
     let bytes = make(MakeOptions {
-        pgn: data_path("sample.pgn"),
+        sources: vec![data_path("sample.pgn")],
         output: output.clone(),
         max_ply: 40,
         min_game: 2,
@@ -151,7 +151,7 @@ fn make_book_white_only_matches_reference_bytes() {
     let directory = temp_path("white");
     let output = directory.join("book.bin");
     let bytes = make(MakeOptions {
-        pgn: data_path("sample.pgn"),
+        sources: vec![data_path("sample.pgn")],
         output: output.clone(),
         max_ply: 40,
         min_game: 2,
@@ -177,7 +177,7 @@ fn make_book_uniform_matches_reference_bytes() {
     let directory = temp_path("uniform");
     let output = directory.join("book.bin");
     let bytes = make(MakeOptions {
-        pgn: data_path("sample.pgn"),
+        sources: vec![data_path("sample.pgn")],
         output: output.clone(),
         max_ply: 40,
         min_game: 2,
@@ -346,7 +346,7 @@ fn pgn_filter_writes_only_accepted_clean_games() {
     let output = directory.join("book.bin");
     let cleaned = directory.join("clean.pgn");
     let (report, _) = make_with_report(MakeOptions {
-        pgn: data_path("filter.pgn"),
+        sources: vec![data_path("filter.pgn")],
         output,
         max_ply: 40,
         min_game: 1,
@@ -391,7 +391,7 @@ fn pgn_audit_reports_filtered_and_invalid_games() {
     let mut progress = |_| {};
     let report = book::audit_pgn(
         &PgnAuditOptions {
-            pgn: data_path("filter.pgn"),
+            sources: vec![data_path("filter.pgn")],
             filter: PgnFilter {
                 min_elo: Some(2000),
                 ..Default::default()
@@ -418,7 +418,7 @@ fn cleaned_pgn_preserves_fen_and_drops_annotations() {
     let output = directory.join("book.bin");
     let cleaned = directory.join("clean.pgn");
     let (_, _) = make_with_report(MakeOptions {
-        pgn: data_path("sample.pgn"),
+        sources: vec![data_path("sample.pgn")],
         output,
         max_ply: 40,
         min_game: 3,
@@ -448,7 +448,7 @@ fn duplicate_games_are_removed_and_cleaned() {
     let output = directory.join("book.bin");
     let cleaned = directory.join("clean.pgn");
     let (report, _) = make_with_report(MakeOptions {
-        pgn: data_path("duplicates.pgn"),
+        sources: vec![data_path("duplicates.pgn")],
         output,
         max_ply: 40,
         min_game: 1,
@@ -484,7 +484,7 @@ fn duplicate_audit_reports_the_removed_game() {
     let mut progress = |_| {};
     let report = book::audit_pgn(
         &PgnAuditOptions {
-            pgn: data_path("duplicates.pgn"),
+            sources: vec![data_path("duplicates.pgn")],
             filter: PgnFilter::default(),
             deduplicate: true,
             cleaned_pgn: None,
@@ -507,12 +507,26 @@ fn merge_book_keeps_first_book_priority() {
     let directory = temp_path("merge");
     let output = directory.join("merged.bin");
     let report = book::merge_books(
-        &data_path("sample-ref.bin"),
-        &data_path("sample-ref-white.bin"),
-        &output,
+        &MergeOptions {
+            inputs: ["sample-ref.bin", "sample-ref-white.bin"]
+                .map(|name| MergeInput {
+                    path: data_path(name),
+                    share: 1,
+                })
+                .into(),
+            mode: MergeMode::Priority,
+            output: output.clone(),
+        },
+        &AtomicBool::new(false),
+        &mut |_| {},
     )
     .expect("merge succeeds");
     assert_eq!(report.skipped, 5);
     assert_eq!(report.out_entries, 10);
+    // Everything in the second book is already in the first one.
+    compare(
+        &fs::read(data_path("sample-ref.bin")).unwrap(),
+        &fs::read(&output).unwrap(),
+    );
     let _ = fs::remove_dir_all(directory);
 }

@@ -128,7 +128,6 @@ jobs:
 
             - `Polyglot-Studio-<version>-macos.dmg`
             - `Polyglot-Studio-<version>-macos.zip`
-            - `Polyglot-Studio-<version>-macos.sha256`
 
             The app is ad-hoc signed but not notarized. On first launch,
             right-click **Polyglot Studio.app** and choose **Open**. See

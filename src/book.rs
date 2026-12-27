@@ -8,7 +8,7 @@
 //! operations exposed by the application:
 //!
 //! * [`make_book`] — compile PGN games into weighted position/move records.
-//! * [`merge_books`] — combine two books with first-book priority.
+//! * [`merge_books`] — combine books by priority, by sum or by share.
 //! * [`dump_book`] — write readable lines for one side.
 //! * [`info_book`] — count line coverage and isolated positions.
 //!
@@ -21,7 +21,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -33,11 +33,17 @@ use shakmaty::san::{San, SanPlus};
 use shakmaty::zobrist::Zobrist64;
 use shakmaty::{CastlingMode, Chess, Color, EnPassantMode, Move, Position, Role};
 
-use crate::pgn::PgnReader;
+use crate::output::{same_file, OutputFile};
+use crate::pgn::{Game, PgnReader};
 
-const COUNT_MAX: u32 = 16_384;
 const HEADER_COMMENT: &str = "Created by Polyglot.";
 const MAX_SEARCH_DEPTH: usize = 1024;
+
+/// Stack size for threads that call [`dump_book`] or [`info_book`].
+///
+/// Both follow book lines recursively, up to 1,024 plies deep. The usual 2 MiB
+/// of a spawned thread are not enough for that in every build configuration.
+pub const SEARCH_STACK_SIZE: usize = 64 * 1024 * 1024;
 
 /// Marker error returned when a long-running operation observes the cancel flag.
 ///
@@ -57,6 +63,13 @@ impl std::error::Error for Cancelled {}
 /// Creates the marker error used by cancellation paths.
 pub fn cancelled() -> anyhow::Error {
     anyhow::Error::new(Cancelled)
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
+    }
+    Ok(())
 }
 
 /// Returns `true` if an error was produced by cooperative cancellation.
@@ -247,19 +260,19 @@ pub fn read_book_header(path: &Path) -> Result<Option<BookHeader>> {
     let nbpredef: usize = lines[2].trim().parse().unwrap_or(0);
     let nbvariants: usize = lines[3].trim().parse().unwrap_or(0);
     let variants_start = 4usize;
-    let variants_end = (variants_start + nbvariants).min(lines.len());
+    // The counts come from the file, so they can be arbitrarily large.
+    let variants_end = variants_start.saturating_add(nbvariants).min(lines.len());
     let variants: Vec<String> = lines[variants_start..variants_end]
         .iter()
         .map(|line| line.trim().to_string())
         .filter(|line| !line.is_empty())
         .collect();
 
-    let cf = 1 + nbvariants;
-    let mut comment_start = variants_end;
-    if cf < nbpredef {
-        comment_start = (comment_start + (nbpredef - cf)).min(lines.len());
-    }
-    let comment = lines[comment_start.min(lines.len())..].join("\n");
+    let cf = nbvariants.saturating_add(1);
+    let comment_start = variants_end
+        .saturating_add(nbpredef.saturating_sub(cf))
+        .min(lines.len());
+    let comment = lines[comment_start..].join("\n");
     Ok(Some(BookHeader { variants, comment }))
 }
 
@@ -314,13 +327,16 @@ fn raw_header(header: &str) -> Vec<u8> {
     out
 }
 
-fn write_book_file(path: &Path, variants: &[String], entries: &[BookEntry]) -> Result<u64> {
-    let header = make_header(variants, HEADER_COMMENT);
-    let raw = raw_header(&header);
-    let file = File::create(path).with_context(|| format!("creating book {}", path.display()))?;
-    let mut writer = BufWriter::new(file);
-    writer.write_all(&raw)?;
+/// Writes the header and all records. The caller commits the file.
+fn write_book<W: Write>(
+    writer: &mut W,
+    variants: &[String],
+    entries: &[BookEntry],
+    cancel: &AtomicBool,
+) -> Result<()> {
+    writer.write_all(&raw_header(&make_header(variants, HEADER_COMMENT)))?;
     for entry in entries {
+        check_cancelled(cancel)?;
         if entry.key == 0 {
             continue;
         }
@@ -329,11 +345,149 @@ fn write_book_file(path: &Path, variants: &[String], entries: &[BookEntry]) -> R
         writer.write_all(&entry.weight.to_be_bytes())?;
         writer.write_all(&entry.learn.to_be_bytes())?;
     }
-    writer.flush()?;
-    let size = fs::metadata(path)
-        .with_context(|| format!("reading size of {}", path.display()))?
-        .len();
-    Ok(size)
+    Ok(())
+}
+
+/// Opens the optional cleaned PGN, refusing to replace a source archive.
+fn create_cleaned_pgn(cleaned: Option<&Path>, sources: &[PathBuf]) -> Result<Option<OutputFile>> {
+    let Some(path) = cleaned else {
+        return Ok(None);
+    };
+    if let Some(source) = sources.iter().find(|source| same_file(path, source)) {
+        bail!(
+            "the cleaned PGN cannot overwrite the source PGN {}",
+            source.display()
+        );
+    }
+    let file = OutputFile::create(path)
+        .with_context(|| format!("creating cleaned PGN {}", path.display()))?;
+    Ok(Some(file))
+}
+
+// ---------------------------------------------------------------------------
+// PGN sources
+// ---------------------------------------------------------------------------
+
+/// Resolves files and folders to the list of PGN files to read.
+///
+/// Folders are searched recursively for `.pgn` files, in alphabetical order.
+/// Hidden files are ignored, which includes the `._*` companions that macOS
+/// writes to foreign volumes. Links to folders are not followed. A file that is
+/// reachable in several ways is read once.
+pub fn collect_pgn_files(sources: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut seen = HashSet::new();
+    for source in sources {
+        let found = if source.is_dir() {
+            pgn_files_in(source)?
+        } else {
+            vec![source.clone()]
+        };
+        for file in found {
+            if seen.insert(fs::canonicalize(&file).unwrap_or_else(|_| file.clone())) {
+                files.push(file);
+            }
+        }
+    }
+    if files.is_empty() {
+        bail!("no PGN files were found in the selected sources");
+    }
+    Ok(files)
+}
+
+fn pgn_files_in(folder: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    let mut folders = vec![folder.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let context = || format!("reading folder {}", folder.display());
+        for entry in fs::read_dir(&folder).with_context(context)? {
+            let entry = entry.with_context(context)?;
+            let path = entry.path();
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            if entry.file_type().with_context(context)?.is_dir() {
+                folders.push(path);
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("pgn"))
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Reads the games of several PGN files as one continuous archive.
+struct Archive {
+    files: Vec<PathBuf>,
+    /// Size of every file, taken when the archive was opened.
+    sizes: Vec<u64>,
+    /// Index of the file being read.
+    current: usize,
+    reader: Option<PgnReader<BufReader<File>>>,
+}
+
+impl Archive {
+    fn open(sources: &[PathBuf]) -> Result<Self> {
+        let files = collect_pgn_files(sources)?;
+        let sizes = files
+            .iter()
+            .map(|file| {
+                fs::metadata(file)
+                    .map(|metadata| metadata.len())
+                    .with_context(|| format!("opening PGN file {}", file.display()))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            files,
+            sizes,
+            current: 0,
+            reader: None,
+        })
+    }
+
+    fn next_game(&mut self) -> Result<Option<Game>> {
+        while let Some(file) = self.files.get(self.current) {
+            let reader = match &mut self.reader {
+                Some(reader) => reader,
+                empty => empty.insert(PgnReader::open(file)?),
+            };
+            let game = reader
+                .next_game()
+                .with_context(|| format!("reading {}", file.display()))?;
+            if game.is_some() {
+                return Ok(game);
+            }
+            self.reader = None;
+            self.current += 1;
+        }
+        Ok(None)
+    }
+
+    /// Bytes read so far and in total.
+    fn progress(&self) -> (u64, u64) {
+        let finished: u64 = self.sizes[..self.current].iter().sum();
+        let current = self.reader.as_ref().map_or(0, PgnReader::position);
+        let total = self.sizes.iter().sum();
+        // A file can grow while it is being read.
+        ((finished + current).min(total), total)
+    }
+
+    /// Describes where the most recent game starts.
+    fn location(&self, game: &Game) -> String {
+        match self.files.get(self.current) {
+            Some(file) if self.files.len() > 1 => format!(
+                "{}, line {}",
+                file.file_name().unwrap_or_default().to_string_lossy(),
+                game.line
+            ),
+            _ => format!("line {}", game.line),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -478,10 +632,7 @@ impl PgnFilter {
             return false;
         }
 
-        let result = game
-            .tag("Result")
-            .or(game.result_token.as_deref())
-            .unwrap_or("*");
+        let result = game.result();
         let result_matches = match self.result {
             ResultFilter::Any => true,
             ResultFilter::Decisive => matches!(result, "1-0" | "0-1"),
@@ -505,51 +656,25 @@ impl PgnFilter {
             }
         }
 
-        if let Some(needle) = self
-            .player
-            .as_ref()
-            .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| !value.is_empty())
-        {
-            let white = game.tag("White").unwrap_or("").to_ascii_lowercase();
-            let black = game.tag("Black").unwrap_or("").to_ascii_lowercase();
-            if !white.contains(&needle) && !black.contains(&needle) {
-                return false;
-            }
-        }
-        if let Some(needle) = self
-            .white_player
-            .as_ref()
-            .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| !value.is_empty())
-        {
-            if !game
-                .tag("White")
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains(&needle)
-            {
-                return false;
-            }
-        }
-        if let Some(needle) = self
-            .black_player
-            .as_ref()
-            .map(|value| value.trim().to_ascii_lowercase())
-            .filter(|value| !value.is_empty())
-        {
-            if !game
-                .tag("Black")
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .contains(&needle)
-            {
-                return false;
-            }
-        }
-
-        true
+        let name_matches = |filter: &Option<String>, tags: &[&str]| {
+            let needle = fold_case(filter.as_deref().unwrap_or("").trim());
+            needle.is_empty()
+                || tags
+                    .iter()
+                    .any(|tag| fold_case(game.tag(tag).unwrap_or("")).contains(&needle))
+        };
+        name_matches(&self.player, &["White", "Black"])
+            && name_matches(&self.white_player, &["White"])
+            && name_matches(&self.black_player, &["Black"])
     }
+}
+
+/// Lowercases text for comparison, including letters such as `Ü` or `Ж`.
+///
+/// Working character by character avoids context rules like the Greek final
+/// sigma, which would make a substring differ from the same letters in a name.
+fn fold_case(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
 /// Extracts the first integer from a rating tag such as `2500` or `2500?`.
@@ -581,8 +706,8 @@ fn parse_year(value: &str) -> Option<u32> {
 /// Inputs and thresholds for [`make_book`].
 #[derive(Clone, Debug)]
 pub struct MakeOptions {
-    /// Source PGN archive.
-    pub pgn: PathBuf,
+    /// Source PGN files, or folders that are searched for them.
+    pub sources: Vec<PathBuf>,
     /// Destination `.bin` file.
     pub output: PathBuf,
     /// Ignore moves beyond this ply (1 = only the first move).
@@ -622,11 +747,17 @@ pub struct MakeProgress {
     pub games_duplicates: u64,
     /// Distinct position/move pairs discovered so far.
     pub entries: usize,
+    /// Bytes of PGN text read so far.
+    pub bytes_read: u64,
+    /// Total size of all sources in bytes.
+    pub bytes_total: u64,
 }
 
 /// Summary returned after a successful [`make_book`] run.
 #[derive(Clone, Debug)]
 pub struct MakeReport {
+    /// PGN files read.
+    pub files: usize,
     /// Games encountered in the PGN.
     pub games_read: u64,
     /// Games that produced at least one valid move.
@@ -671,7 +802,7 @@ struct Record {
     outcome: u32,
 }
 
-/// Compiles a PGN archive into a Polyglot book.
+/// Compiles one or more PGN files into a Polyglot book.
 ///
 /// # Algorithm
 ///
@@ -686,6 +817,9 @@ struct Record {
 /// A result of `1-0` contributes `2`, a draw contributes `1`, and `0-1`
 /// contributes `0` to the mover's score. Moves are grouped by position and
 /// move, then filtered by game count, score, colour and the uniform setting.
+/// Counts are exact for any number of games. The original utility halves the
+/// statistics of a position once a move reaches 16,384 games, which makes its
+/// thresholds unreliable for large archives; smaller books are identical.
 ///
 /// # Filters and cleaning
 ///
@@ -707,6 +841,11 @@ struct Record {
 /// 2,000 games and once at the end. The callback runs on the worker thread, so
 /// the UI must forward it through a channel rather than touching `egui` state.
 ///
+/// # Output files
+///
+/// The book and the cleaned PGN replace existing files only after the whole run
+/// has succeeded. A cancelled or failed run leaves them untouched.
+///
 /// # Strictness
 ///
 /// With `options.strict == false` a bad game is skipped and counted in
@@ -726,21 +865,28 @@ pub fn make_book(
         bail!("maximum plies must be at least 1");
     }
 
-    let mut reader = PgnReader::open(&options.pgn)?;
-    let mut positions: AHashMap<u64, PositionStats> = AHashMap::new();
-    let mut clean_writer = if let Some(path) = &options.cleaned_pgn {
-        if path == &options.pgn {
-            bail!("the cleaned PGN cannot overwrite the source PGN");
-        }
-        if path == &options.output {
+    if let Some(path) = &options.cleaned_pgn {
+        if same_file(path, &options.output) {
             bail!("the cleaned PGN and the book output must use different paths");
         }
-        Some(BufWriter::new(File::create(path).with_context(|| {
-            format!("creating cleaned PGN {}", path.display())
-        })?))
-    } else {
-        None
-    };
+    }
+
+    let mut archive = Archive::open(&options.sources)?;
+    if let Some(source) = archive
+        .files
+        .iter()
+        .find(|source| same_file(&options.output, source))
+    {
+        bail!(
+            "the output book cannot overwrite the PGN source {}",
+            source.display()
+        );
+    }
+    let mut positions: AHashMap<u64, PositionStats> = AHashMap::new();
+    let mut clean_writer = create_cleaned_pgn(options.cleaned_pgn.as_deref(), &archive.files)?;
+    // Opened early so an unwritable folder is reported before the long scan.
+    let mut book_writer = OutputFile::create(&options.output)
+        .with_context(|| format!("creating book {}", options.output.display()))?;
     let validate_full =
         options.validate_full || options.cleaned_pgn.is_some() || options.deduplicate;
     let mut seen_games: AHashSet<u64> = AHashSet::new();
@@ -753,23 +899,35 @@ pub fn make_book(
     let mut skipped = 0u64;
     let mut sample_errors = Vec::new();
 
-    while let Some(game) = reader.next_game()? {
+    while let Some(game) = archive.next_game()? {
         games_read += 1;
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
 
-        if !options.filter.accepts(&game) {
+        // Broken games go to `game_records`, which reports the reason.
+        if game.error.is_none() && !options.filter.accepts(&game) {
             filtered += 1;
         } else {
             match game_records(&game, options.max_ply, validate_full) {
-                Ok((records, signature)) => {
+                Ok(ValidGame {
+                    records,
+                    signature,
+                    start,
+                    moves,
+                }) => {
                     if options.deduplicate && !seen_games.insert(signature) {
                         duplicates += 1;
                     } else {
                         games_used += 1;
                         if let Some(writer) = clean_writer.as_mut() {
-                            write_clean_game(writer, &game, options.seven_tag_roster)?;
+                            write_clean_game(
+                                writer,
+                                &game,
+                                start,
+                                &moves,
+                                options.seven_tag_roster,
+                            )?;
                         }
                         for record in records {
                             let stats =
@@ -783,34 +941,25 @@ pub fn make_book(
                             if is_new {
                                 entry_count += 1;
                             }
-                            let needs_halving = {
-                                let move_stats = stats
-                                    .moves
-                                    .entry(record.raw_move)
-                                    .or_insert(MoveStats { n: 0, sum: 0 });
-                                move_stats.n += 1;
-                                move_stats.sum += record.outcome;
-                                move_stats.n >= COUNT_MAX
-                            };
-                            if needs_halving {
-                                for move_stats in stats.moves.values_mut() {
-                                    move_stats.n = move_stats.n.div_ceil(2);
-                                    move_stats.sum = move_stats.sum.div_ceil(2);
-                                }
-                            }
+                            let move_stats = stats
+                                .moves
+                                .entry(record.raw_move)
+                                .or_insert(MoveStats { n: 0, sum: 0 });
+                            move_stats.n += 1;
+                            move_stats.sum += record.outcome;
                         }
                     }
                 }
                 Err(error) => {
                     if options.strict {
                         return Err(error
-                            .context(format!("game {} (start line {})", games_read, game.line)));
+                            .context(format!("game {games_read} ({})", archive.location(&game))));
                     }
                     skipped += 1;
                     if sample_errors.len() < 8 {
                         sample_errors.push(format!(
-                            "Game {} (line {}): {}",
-                            games_read, game.line, error
+                            "Game {games_read} ({}): {error}",
+                            archive.location(&game)
                         ));
                     }
                 }
@@ -818,7 +967,10 @@ pub fn make_book(
         }
 
         if games_read.is_multiple_of(2_000) {
+            let (bytes_read, bytes_total) = archive.progress();
             progress(MakeProgress {
+                bytes_read,
+                bytes_total,
                 games_read,
                 games_used,
                 games_filtered: filtered,
@@ -828,11 +980,10 @@ pub fn make_book(
         }
     }
 
-    if let Some(mut writer) = clean_writer {
-        writer.flush()?;
-    }
-
+    let (bytes_read, bytes_total) = archive.progress();
     progress(MakeProgress {
+        bytes_read,
+        bytes_total,
         games_read,
         games_used,
         games_filtered: filtered,
@@ -855,23 +1006,24 @@ pub fn make_book(
         if !keep_color {
             continue;
         }
-        for (raw_move, move_stats) in &stats.moves {
-            if move_stats.n < options.min_game || move_stats.sum == 0 {
-                continue;
-            }
-            let score = (move_stats.sum as f64 / move_stats.n as f64) / 2.0;
-            if score < min_score {
-                continue;
-            }
+        let retained: Vec<(u16, u32)> = stats
+            .moves
+            .iter()
+            .filter(|(_, move_stats)| {
+                move_stats.n >= options.min_game
+                    && move_stats.sum > 0
+                    && f64::from(move_stats.sum) / f64::from(move_stats.n) / 2.0 >= min_score
+            })
+            .map(|(&raw_move, move_stats)| (raw_move, move_stats.sum))
+            .collect();
+        let largest = retained.iter().map(|&(_, sum)| sum).max().unwrap_or(0);
+        for (raw_move, sum) in retained {
             let weight = if options.uniform {
-                1u16
+                1
             } else {
-                move_stats.sum.min(u16::MAX as u32) as u16
+                scale_weight(sum.into(), largest.into())
             };
-            if weight == 0 {
-                continue;
-            }
-            output_entries.push(BookEntry::new(*key, *raw_move, weight));
+            output_entries.push(BookEntry::new(*key, raw_move, weight));
         }
     }
 
@@ -883,9 +1035,19 @@ pub fn make_book(
             .then_with(|| a.raw_move.cmp(&b.raw_move))
     });
 
-    let file_size = write_book_file(&options.output, &["normal".to_owned()], &output_entries)?;
+    write_book(
+        &mut book_writer,
+        &["normal".to_owned()],
+        &output_entries,
+        cancel,
+    )?;
+    if let Some(writer) = clean_writer {
+        writer.commit()?;
+    }
+    let file_size = book_writer.commit()?;
 
     Ok(MakeReport {
+        files: archive.files.len(),
         games_read,
         games_used,
         skipped,
@@ -900,18 +1062,77 @@ pub fn make_book(
     })
 }
 
+/// Fits a result score into the 16-bit weight field of a book record.
+///
+/// Scores are stored unchanged while the `largest` one of the position fits.
+/// Otherwise all of them shrink by the same factor, so the relative frequency
+/// of the moves is kept. A playable move never drops to the unplayable weight 0.
+fn scale_weight(sum: u64, largest: u64) -> u16 {
+    const LIMIT: u64 = u16::MAX as u64;
+    let weight = if sum == 0 || largest <= LIMIT {
+        sum
+    } else {
+        ((sum * LIMIT + largest / 2) / largest).max(1)
+    };
+    weight.min(LIMIT) as u16
+}
+
+/// Reads a FEN as typed or pasted by a user.
+///
+/// `startpos` and an empty text mean the normal starting position. Castling
+/// rights that only make sense in Chess960 are accepted.
+pub fn parse_fen(text: &str) -> Result<Chess> {
+    if text.trim().is_empty() {
+        return Ok(Chess::default());
+    }
+    position_from_fen(text, false).or_else(|error| position_from_fen(text, true).map_err(|_| error))
+}
+
+/// `chess960` forces Chess960 castling; otherwise the castling field decides.
+fn position_from_fen(fen: &str, chess960: bool) -> Result<Chess> {
+    let fen = fen.trim();
+    if fen.eq_ignore_ascii_case("startpos") {
+        return Ok(Chess::default());
+    }
+    // Shredder-FEN names the rook files instead of using K and Q.
+    let names_files = fen.split_whitespace().nth(2).is_some_and(|castling| {
+        castling
+            .chars()
+            .any(|c| c.is_ascii_alphabetic() && !matches!(c, 'K' | 'Q' | 'k' | 'q'))
+    });
+    let mode = if chess960 || names_files {
+        CastlingMode::Chess960
+    } else {
+        CastlingMode::Standard
+    };
+    Fen::from_ascii(fen.as_bytes())
+        .map_err(|_| anyhow!("invalid FEN \"{fen}\""))?
+        .into_position::<Chess>(mode)
+        .map_err(|_| anyhow!("illegal FEN position \"{fen}\""))
+}
+
+/// A game whose moves have been checked by the rules engine.
+struct ValidGame {
+    /// Position/move records up to the requested depth.
+    records: Vec<Record>,
+    /// Full-game signature used by duplicate detection.
+    signature: u64,
+    /// Starting position.
+    start: Chess,
+    /// Every checked move; the complete main line if full validation is on.
+    moves: Vec<Move>,
+}
+
 /// Converts one PGN game into a transaction of position/move records.
 ///
 /// Records are returned to the caller only after the whole game has been
 /// validated, so a skipped game contributes no partial data. This makes the
 /// tolerant mode safe: malformed games cannot leave a half-populated line in
-/// the book. The second return value is a full-game signature used by
-/// duplicate detection.
-fn game_records(
-    game: &crate::pgn::Game,
-    max_ply: u32,
-    validate_full: bool,
-) -> Result<(Vec<Record>, u64)> {
+/// the book.
+fn game_records(game: &crate::pgn::Game, max_ply: u32, validate_full: bool) -> Result<ValidGame> {
+    if let Some(problem) = &game.error {
+        bail!("{problem}");
+    }
     let variant = game.tag("Variant").unwrap_or("standard");
     let variant_lower = variant.trim().to_ascii_lowercase();
     let supported = matches!(
@@ -932,36 +1153,16 @@ fn game_records(
     let chess960 = matches!(
         variant_lower.as_str(),
         "chess960" | "fischerrandom" | "fischer random"
-    ) || fen
-        .and_then(|fen| fen.split_whitespace().nth(2))
-        .is_some_and(|castling| {
-            castling
-                .chars()
-                .any(|c| c.is_ascii_alphabetic() && !matches!(c, 'K' | 'Q' | 'k' | 'q'))
-        });
-    let mode = if chess960 {
-        CastlingMode::Chess960
-    } else {
-        CastlingMode::Standard
+    );
+    let mut pos = match fen {
+        Some(fen) => position_from_fen(fen, chess960)?,
+        None => Chess::default(),
     };
 
-    let mut pos = if let Some(fen) = fen {
-        let fen = if fen.trim().eq_ignore_ascii_case("startpos") {
-            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-        } else {
-            fen
-        };
-        Fen::from_ascii(fen.as_bytes())
-            .map_err(|_| anyhow!("invalid FEN \"{fen}\""))?
-            .into_position::<Chess>(mode)
-            .map_err(|_| anyhow!("illegal FEN position \"{fen}\""))?
-    } else {
-        Chess::default()
-    };
-
-    let result = match game.tag("Result").or(game.result_token.as_deref()) {
-        Some("1-0") => 1i32,
-        Some("0-1") => -1i32,
+    let start = pos.clone();
+    let mut result = match game.result() {
+        "1-0" => 1i32,
+        "0-1" => -1i32,
         _ => 0i32,
     };
 
@@ -971,7 +1172,7 @@ fn game_records(
     (game.moves.len() as u64).hash(&mut signature);
 
     let mut records = Vec::with_capacity(game.moves.len().min(max_ply as usize));
-    let mut result = result;
+    let mut moves = Vec::with_capacity(game.moves.len());
     for (ply, san_text) in game.moves.iter().enumerate() {
         if ply as u32 >= max_ply && !validate_full {
             break;
@@ -990,66 +1191,76 @@ fn game_records(
             });
         }
         result = -result;
+        moves.push(mv);
         pos.play_unchecked(mv);
     }
-    Ok((records, signature.finish()))
+    Ok(ValidGame {
+        records,
+        signature: signature.finish(),
+        start,
+        moves,
+    })
 }
 
 /// Writes one validated game as clean PGN.
 ///
-/// Comments, NAGs and variations are already absent because [`crate::pgn::Game`]
-/// keeps only the main line. `seven_tag_roster` additionally drops non-roster
-/// tags, while always retaining `FEN`, `SetUp` and `Variant` when present so the
+/// Moves are written from `moves` rather than copied, so spellings such as
+/// `0-0` or `e8Q` become standard SAN and the result is always valid. Comments,
+/// NAGs and variations are already absent because [`crate::pgn::Game`] keeps
+/// only the main line. `seven_tag_roster` additionally drops non-roster tags,
+/// while always retaining `FEN`, `SetUp` and `Variant` when present so the
 /// starting position is not lost.
 fn write_clean_game<W: Write>(
     writer: &mut W,
     game: &crate::pgn::Game,
+    start: Chess,
+    moves: &[Move],
     seven_tag_roster: bool,
 ) -> Result<()> {
-    let result_value = game
-        .tag("Result")
-        .or(game.result_token.as_deref())
-        .unwrap_or("*");
+    let result = game.result();
     let mut wrote_result = false;
-    let mut wrote_setup = false;
-    let has_fen = game.tag("FEN").is_some();
+    // An empty or "startpos" FEN means the normal starting position.
+    let has_fen = game.tag("FEN").is_some_and(|fen| {
+        let fen = fen.trim();
+        !fen.is_empty() && !fen.eq_ignore_ascii_case("startpos")
+    });
 
     for (name, value) in &game.tags {
         if seven_tag_roster && !keep_clean_tag(name) {
             continue;
         }
         if name.eq_ignore_ascii_case("Result") {
-            wrote_result = true;
+            if !wrote_result {
+                writeln!(writer, "[Result \"{result}\"]")?;
+                wrote_result = true;
+            }
+            continue;
         }
-        if name.eq_ignore_ascii_case("SetUp") {
-            wrote_setup = true;
+        // Written below, because it has to agree with the FEN tag.
+        if name.eq_ignore_ascii_case("SetUp") || (name.eq_ignore_ascii_case("FEN") && !has_fen) {
+            continue;
         }
         writeln!(writer, "[{name} \"{}\"]", escape_tag(value))?;
     }
     if !wrote_result {
-        writeln!(writer, "[Result \"{}\"]", escape_tag(result_value))?;
+        writeln!(writer, "[Result \"{result}\"]")?;
     }
-    if has_fen && !wrote_setup {
+    if has_fen {
         writeln!(writer, "[SetUp \"1\"]")?;
     }
     writeln!(writer)?;
 
-    let (mut white_to_move, mut move_number) = game.tag("FEN").map(fen_start).unwrap_or((true, 1));
-    for (index, san) in game.moves.iter().enumerate() {
-        if white_to_move {
-            write!(writer, "{move_number}. ")?;
+    let mut position = start;
+    for (index, &mv) in moves.iter().enumerate() {
+        if position.turn().is_white() {
+            write!(writer, "{}. ", position.fullmoves())?;
         } else if index == 0 {
-            write!(writer, "{move_number}... ")?;
+            write!(writer, "{}... ", position.fullmoves())?;
         }
+        let san = SanPlus::from_move_and_play_unchecked(&mut position, mv);
         write!(writer, "{san} ")?;
-        if white_to_move {
-            white_to_move = false;
-        } else {
-            white_to_move = true;
-            move_number += 1;
-        }
     }
-    writeln!(writer, "{result_value}")?;
+    writeln!(writer, "{result}")?;
     writeln!(writer)?;
     Ok(())
 }
@@ -1063,27 +1274,12 @@ fn keep_clean_tag(name: &str) -> bool {
             .any(|tag| name.eq_ignore_ascii_case(tag))
 }
 
-/// Escapes a PGN tag value.
+/// Escapes a PGN tag value. Tag values cannot contain line breaks.
 fn escape_tag(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// Extracts side-to-move and full-move number from a FEN tag.
-fn fen_start(fen: &str) -> (bool, u32) {
-    if fen.trim().eq_ignore_ascii_case("startpos") {
-        return (true, 1);
-    }
-    let mut parts = fen.split_whitespace();
-    let _board = parts.next();
-    let turn = parts.next().unwrap_or("w");
-    let _castling = parts.next();
-    let _ep = parts.next();
-    let _halfmove = parts.next();
-    let fullmove = parts
-        .next()
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(1);
-    (turn != "b", fullmove)
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(char::is_control, " ")
 }
 
 /// Progress emitted while auditing or cleaning a PGN.
@@ -1099,13 +1295,17 @@ pub struct PgnAuditProgress {
     pub games_duplicates: u64,
     /// Games accepted by filters but rejected by move/FEN validation.
     pub games_invalid: u64,
+    /// Bytes of PGN text read so far.
+    pub bytes_read: u64,
+    /// Total size of all sources in bytes.
+    pub bytes_total: u64,
 }
 
 /// Inputs for [`audit_pgn`].
 #[derive(Clone, Debug)]
 pub struct PgnAuditOptions {
-    /// Source PGN archive.
-    pub pgn: PathBuf,
+    /// Source PGN files, or folders that are searched for them.
+    pub sources: Vec<PathBuf>,
     /// Optional tag/length filters.
     pub filter: PgnFilter,
     /// Drop exact duplicate games, keeping the first occurrence.
@@ -1119,6 +1319,8 @@ pub struct PgnAuditOptions {
 /// Result of a PGN audit / clean pass.
 #[derive(Clone, Debug)]
 pub struct PgnAuditReport {
+    /// PGN files read.
+    pub files: usize,
     /// Total games encountered in the source.
     pub games_read: u64,
     /// Games accepted by filters and fully validated.
@@ -1139,7 +1341,7 @@ pub struct PgnAuditReport {
     pub elapsed: Duration,
 }
 
-/// Checks a PGN archive, applies filters, and optionally writes a clean file.
+/// Checks PGN files, applies filters, and optionally writes a clean file.
 ///
 /// This is the no-book-output counterpart of [`make_book`]. It validates every
 /// move in every accepted game, reports invalid games, and writes accepted
@@ -1152,17 +1354,8 @@ pub fn audit_pgn(
     progress: &mut dyn FnMut(PgnAuditProgress),
 ) -> Result<PgnAuditReport> {
     let started = Instant::now();
-    let mut reader = PgnReader::open(&options.pgn)?;
-    let mut clean_writer = if let Some(path) = &options.cleaned_pgn {
-        if path == &options.pgn {
-            bail!("the cleaned PGN cannot overwrite the source PGN");
-        }
-        Some(BufWriter::new(File::create(path).with_context(|| {
-            format!("creating cleaned PGN {}", path.display())
-        })?))
-    } else {
-        None
-    };
+    let mut archive = Archive::open(&options.sources)?;
+    let mut clean_writer = create_cleaned_pgn(options.cleaned_pgn.as_deref(), &archive.files)?;
 
     let mut seen_games: AHashSet<u64> = AHashSet::new();
     let mut games_read = 0u64;
@@ -1172,23 +1365,35 @@ pub fn audit_pgn(
     let mut games_invalid = 0u64;
     let mut sample_errors = Vec::new();
 
-    while let Some(game) = reader.next_game()? {
+    while let Some(game) = archive.next_game()? {
         games_read += 1;
         if cancel.load(Ordering::Relaxed) {
             return Err(cancelled());
         }
 
-        if !options.filter.accepts(&game) {
+        // Broken games go to `game_records`, which reports the reason.
+        if game.error.is_none() && !options.filter.accepts(&game) {
             games_filtered += 1;
         } else {
             match game_records(&game, 0, true) {
-                Ok((_, signature)) => {
+                Ok(ValidGame {
+                    signature,
+                    start,
+                    moves,
+                    ..
+                }) => {
                     if options.deduplicate && !seen_games.insert(signature) {
                         games_duplicates += 1;
                     } else {
                         games_kept += 1;
                         if let Some(writer) = clean_writer.as_mut() {
-                            write_clean_game(writer, &game, options.seven_tag_roster)?;
+                            write_clean_game(
+                                writer,
+                                &game,
+                                start,
+                                &moves,
+                                options.seven_tag_roster,
+                            )?;
                         }
                     }
                 }
@@ -1196,8 +1401,8 @@ pub fn audit_pgn(
                     games_invalid += 1;
                     if sample_errors.len() < 8 {
                         sample_errors.push(format!(
-                            "Game {} (line {}): {}",
-                            games_read, game.line, error
+                            "Game {games_read} ({}): {error}",
+                            archive.location(&game)
                         ));
                     }
                 }
@@ -1205,7 +1410,10 @@ pub fn audit_pgn(
         }
 
         if games_read.is_multiple_of(2_000) {
+            let (bytes_read, bytes_total) = archive.progress();
             progress(PgnAuditProgress {
+                bytes_read,
+                bytes_total,
                 games_read,
                 games_kept,
                 games_filtered,
@@ -1215,11 +1423,18 @@ pub fn audit_pgn(
         }
     }
 
-    if let Some(mut writer) = clean_writer {
-        writer.flush()?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err(cancelled());
     }
+    let file_size = match clean_writer {
+        Some(writer) => writer.commit()?,
+        None => 0,
+    };
 
+    let (bytes_read, bytes_total) = archive.progress();
     progress(PgnAuditProgress {
+        bytes_read,
+        bytes_total,
         games_read,
         games_kept,
         games_filtered,
@@ -1227,14 +1442,8 @@ pub fn audit_pgn(
         games_invalid,
     });
 
-    let file_size = options
-        .cleaned_pgn
-        .as_ref()
-        .and_then(|path| fs::metadata(path).ok())
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
-
     Ok(PgnAuditReport {
+        files: archive.files.len(),
         games_read,
         games_kept,
         games_filtered,
@@ -1249,16 +1458,18 @@ pub fn audit_pgn(
 
 /// Parses a SAN move with a few real-world tolerance rules.
 ///
-/// Handles `0-0`/`o-o` castling spellings, `e.p.` suffixes, trailing check
+/// Handles `0-0`/`o-o` castling spellings, `e.p.`/`ep` suffixes, trailing check
 /// markers, and promotions written without `=` (for example `e8Q`). The move is
 /// resolved against `pos`, so ambiguous or illegal notation is rejected rather
 /// than guessed.
 fn parse_san_move(pos: &Chess, text: &str) -> Result<Move> {
-    let mut cleaned = text.trim();
-    if cleaned.to_ascii_lowercase().ends_with("e.p.") {
-        cleaned = cleaned[..cleaned.len() - 4].trim_end();
+    let mut cleaned = text.trim().trim_end_matches(['+', '#']);
+    for suffix in ["e.p.", "e.p", "ep"] {
+        if let Some(rest) = cleaned.strip_suffix(suffix) {
+            cleaned = rest.trim_end_matches(['+', '#']);
+            break;
+        }
     }
-    cleaned = cleaned.trim_end_matches(['+', '#']);
     if cleaned.is_empty() {
         bail!("empty move");
     }
@@ -1304,90 +1515,239 @@ fn parse_san_move(pos: &Chess, text: &str) -> Result<Move> {
 // merge-book
 // ---------------------------------------------------------------------------
 
+/// How positions that occur in several books are combined.
+///
+/// A position that occurs in only one book is always copied unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MergeMode {
+    /// The first listed book that knows a position provides all its moves. This
+    /// is what the original `merge-book` does.
+    #[default]
+    Priority,
+    /// Weights of the same move are added. Suitable for books that were built
+    /// with the same settings, for example from separate parts of an archive.
+    Add,
+    /// Every book contributes its move probabilities according to its share, no
+    /// matter how large its weights are.
+    Blend,
+}
+
+/// One book taking part in a merge.
+#[derive(Clone, Debug)]
+pub struct MergeInput {
+    /// Source book.
+    pub path: PathBuf,
+    /// Relative influence in [`MergeMode::Blend`]; ignored by the other modes.
+    pub share: u32,
+}
+
+/// Inputs for [`merge_books`].
+#[derive(Clone, Debug)]
+pub struct MergeOptions {
+    /// Two or more books. The order matters for [`MergeMode::Priority`].
+    pub inputs: Vec<MergeInput>,
+    /// Rule for positions that occur in several books.
+    pub mode: MergeMode,
+    /// Destination `.bin` file.
+    pub output: PathBuf,
+}
+
+/// Progress emitted while merging.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MergeProgress {
+    /// Input records processed so far.
+    pub entries_done: u64,
+    /// Records in all inputs.
+    pub entries_total: u64,
+}
+
 /// Summary returned after a successful merge.
 #[derive(Clone, Debug)]
 pub struct MergeReport {
-    /// Number of data records in the first book.
-    pub in1_entries: usize,
-    /// Number of data records in the second book.
-    pub in2_entries: usize,
+    /// Number of data records in every input, in the given order.
+    pub in_entries: Vec<usize>,
     /// Number of data records written.
     pub out_entries: usize,
-    /// Records dropped because their position key already exists in book one.
+    /// Positions that occurred in more than one book.
+    pub shared_positions: usize,
+    /// Records dropped because a book with higher priority has the position.
     pub skipped: usize,
-    /// Union of both input variant lists.
+    /// Union of the variant lists of all inputs.
     pub variants: Vec<String>,
     /// Size of the merged file in bytes.
     pub file_size: u64,
 }
 
-/// Merges two books, giving the first book priority per position key.
+/// Merges two or more books into one.
 ///
-/// Both input files are read fully before the output is created, which makes
-/// the operation safe even if the destination happens to be one of the inputs.
-/// Entries inside a position keep their original order; keys are emitted in
-/// ascending order so the result is a valid searchable book.
-pub fn merge_books(in1: &Path, in2: &Path, output: &Path) -> Result<MergeReport> {
-    let mut entries1 = read_book_entries(in1)?;
-    let mut entries2 = read_book_entries(in2)?;
-    entries1.sort_by_key(|entry| entry.key);
-    entries2.sort_by_key(|entry| entry.key);
+/// All inputs are read fully before the output is created, which makes the
+/// operation safe even if the destination happens to be one of them. Keys are
+/// emitted in ascending order so the result is a valid searchable book.
+/// `cancel` is polled throughout; a cancelled merge leaves an existing
+/// destination untouched.
+pub fn merge_books(
+    options: &MergeOptions,
+    cancel: &AtomicBool,
+    progress: &mut dyn FnMut(MergeProgress),
+) -> Result<MergeReport> {
+    if options.inputs.len() < 2 {
+        bail!("at least two books are needed for a merge");
+    }
+    if options.mode == MergeMode::Blend && options.inputs.iter().any(|input| input.share == 0) {
+        bail!("the share of every book must be at least 1");
+    }
 
-    let header1 = read_book_header(in1)?.unwrap_or(BookHeader {
-        variants: vec!["normal".to_owned()],
-        comment: String::new(),
-    });
-    let header2 = read_book_header(in2)?.unwrap_or(BookHeader {
-        variants: vec!["normal".to_owned()],
-        comment: String::new(),
-    });
-    let mut variants = header1.variants;
-    for variant in header2.variants {
-        if !variants.iter().any(|existing| existing == &variant) {
-            variants.push(variant);
+    let mut books = Vec::with_capacity(options.inputs.len());
+    let mut variants: Vec<String> = Vec::new();
+    for input in &options.inputs {
+        check_cancelled(cancel)?;
+        let mut entries = read_book_entries(&input.path)?;
+        check_cancelled(cancel)?;
+        // The sort is stable, so moves of a position keep their order.
+        entries.sort_by_key(|entry| entry.key);
+        books.push(entries);
+        let names = read_book_header(&input.path)?
+            .map(|header| header.variants)
+            .filter(|names| !names.is_empty())
+            .unwrap_or_else(|| vec!["normal".to_owned()]);
+        for name in names {
+            if !variants.contains(&name) {
+                variants.push(name);
+            }
         }
     }
-    if variants.is_empty() {
-        variants.push("normal".to_owned());
-    }
 
-    let mut merged = Vec::with_capacity(entries1.len() + entries2.len());
-    let mut i = 0usize;
-    let mut j = 0usize;
+    let entries_total: usize = books.iter().map(Vec::len).sum();
+    let mut merged = Vec::with_capacity(entries_total);
+    let mut remaining: Vec<&[BookEntry]> = books.iter().map(Vec::as_slice).collect();
+    let mut entries_done = 0usize;
+    let mut reported = 0usize;
+    let mut shared_positions = 0usize;
     let mut skipped = 0usize;
-    while i < entries1.len() || j < entries2.len() {
-        if i >= entries1.len() {
-            merged.push(entries2[j]);
-            j += 1;
-        } else if j >= entries2.len() || entries1[i].key < entries2[j].key {
-            merged.push(entries1[i]);
-            i += 1;
-        } else if entries1[i].key > entries2[j].key {
-            merged.push(entries2[j]);
-            j += 1;
-        } else {
-            let key = entries1[i].key;
-            // Input 1 has priority for the whole position key.
-            while i < entries1.len() && entries1[i].key == key {
-                merged.push(entries1[i]);
-                i += 1;
-            }
-            while j < entries2.len() && entries2[j].key == key {
-                skipped += 1;
-                j += 1;
+    while let Some(key) = remaining
+        .iter()
+        .filter_map(|entries| entries.first().map(|entry| entry.key))
+        .min()
+    {
+        check_cancelled(cancel)?;
+        // The moves that every book has for this position.
+        let mut groups: Vec<(u32, &[BookEntry])> = Vec::new();
+        for (input, entries) in options.inputs.iter().zip(&mut remaining) {
+            let count = entries.iter().take_while(|entry| entry.key == key).count();
+            if count > 0 {
+                let (group, rest) = entries.split_at(count);
+                groups.push((input.share, group));
+                *entries = rest;
+                entries_done += count;
             }
         }
+        if groups.len() > 1 {
+            shared_positions += 1;
+        }
+        match options.mode {
+            _ if groups.len() == 1 => merged.extend_from_slice(groups[0].1),
+            MergeMode::Priority => {
+                merged.extend_from_slice(groups[0].1);
+                skipped += groups[1..]
+                    .iter()
+                    .map(|(_, group)| group.len())
+                    .sum::<usize>();
+            }
+            MergeMode::Add => merged.extend(add_moves(&groups)),
+            MergeMode::Blend => merged.extend(blend_moves(&groups)),
+        }
+        if entries_done - reported >= 50_000 {
+            reported = entries_done;
+            progress(MergeProgress {
+                entries_done: entries_done as u64,
+                entries_total: entries_total as u64,
+            });
+        }
     }
+    progress(MergeProgress {
+        entries_done: entries_total as u64,
+        entries_total: entries_total as u64,
+    });
 
-    let file_size = write_book_file(output, &variants, &merged)?;
+    let mut writer = OutputFile::create(&options.output)
+        .with_context(|| format!("creating book {}", options.output.display()))?;
+    write_book(&mut writer, &variants, &merged, cancel)?;
+    let file_size = writer.commit()?;
     Ok(MergeReport {
-        in1_entries: entries1.len(),
-        in2_entries: entries2.len(),
+        in_entries: books.iter().map(Vec::len).collect(),
         out_entries: merged.len(),
+        shared_positions,
         skipped,
         variants,
         file_size,
     })
+}
+
+/// Adds up the weights of equal moves.
+fn add_moves(groups: &[(u32, &[BookEntry])]) -> Vec<BookEntry> {
+    let mut moves: Vec<(BookEntry, u64)> = Vec::new();
+    for entry in groups.iter().flat_map(|(_, group)| *group) {
+        let weight = u64::from(entry.weight);
+        match moves
+            .iter_mut()
+            .find(|(known, _)| known.raw_move == entry.raw_move)
+        {
+            Some((_, sum)) => *sum += weight,
+            None => moves.push((*entry, weight)),
+        }
+    }
+    let largest = moves.iter().map(|&(_, sum)| sum).max().unwrap_or(0);
+    by_weight(
+        moves
+            .into_iter()
+            .map(|(entry, sum)| (entry, scale_weight(sum, largest))),
+    )
+}
+
+/// Averages the move probabilities of all books, weighted by their shares.
+fn blend_moves(groups: &[(u32, &[BookEntry])]) -> Vec<BookEntry> {
+    let mut moves: Vec<(BookEntry, f64)> = Vec::new();
+    for (share, group) in groups {
+        let total: u64 = group.iter().map(|entry| u64::from(entry.weight)).sum();
+        for entry in *group {
+            // A book without playable moves here has no opinion.
+            let part = if total == 0 {
+                0.0
+            } else {
+                f64::from(*share) * f64::from(entry.weight) / total as f64
+            };
+            match moves
+                .iter_mut()
+                .find(|(known, _)| known.raw_move == entry.raw_move)
+            {
+                Some((_, sum)) => *sum += part,
+                None => moves.push((*entry, part)),
+            }
+        }
+    }
+    let largest = moves.iter().map(|&(_, sum)| sum).fold(0.0, f64::max);
+    by_weight(moves.into_iter().map(|(entry, sum)| {
+        let weight = if sum > 0.0 {
+            // Use the full range so that small shares keep their precision.
+            (sum / largest * f64::from(u16::MAX)).round().max(1.0) as u16
+        } else {
+            0
+        };
+        (entry, weight)
+    }))
+}
+
+/// Assigns new weights and sorts like `make-book`: strongest move first.
+fn by_weight(moves: impl Iterator<Item = (BookEntry, u16)>) -> Vec<BookEntry> {
+    let mut entries: Vec<BookEntry> = moves
+        .map(|(entry, weight)| BookEntry { weight, ..entry })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.weight
+            .cmp(&a.weight)
+            .then_with(|| a.raw_move.cmp(&b.raw_move))
+    });
+    entries
 }
 
 // ---------------------------------------------------------------------------
@@ -1403,7 +1763,16 @@ pub struct BookMove {
     pub weight: u16,
 }
 
-/// In-memory index used by the dump and info traversals.
+/// The stored moves of one position, as returned by [`BookIndex::entries_at`].
+#[derive(Clone, Debug, Default)]
+pub struct PositionEntries {
+    /// Legal moves with their weights, strongest first.
+    pub moves: Vec<(Move, u16)>,
+    /// Records that are not legal here, for example after a key collision.
+    pub illegal: usize,
+}
+
+/// In-memory index used by the explorer and by the dump and info traversals.
 #[derive(Debug)]
 pub struct BookIndex {
     /// Position key → candidate moves, in file order.
@@ -1422,8 +1791,9 @@ impl BookIndex {
     /// Header records and records with a zero move are skipped. Move decoding
     /// and legality checks are deliberately lazy: they happen when a position
     /// is visited, because the same encoded move is meaningless without the
-    /// position that gives it context.
-    pub fn load(path: &Path) -> Result<Self> {
+    /// position that gives it context. `cancel` is polled for every record.
+    pub fn load(path: &Path, cancel: &AtomicBool) -> Result<Self> {
+        check_cancelled(cancel)?;
         let entries = read_book_entries(path)?;
         let file_size = fs::metadata(path)
             .with_context(|| format!("reading size of {}", path.display()))?
@@ -1432,6 +1802,7 @@ impl BookIndex {
         let mut distinct = AHashSet::new();
         let mut valid_entries = 0usize;
         for entry in entries {
+            check_cancelled(cancel)?;
             distinct.insert(entry.key);
             if entry.raw_move == 0 {
                 continue;
@@ -1448,6 +1819,28 @@ impl BookIndex {
             entries: valid_entries,
             file_size,
         })
+    }
+
+    /// Returns everything the book stores for `pos`, strongest move first.
+    ///
+    /// Unlike [`BookIndex::book_moves`] this includes moves with weight 0, which
+    /// book readers never play.
+    pub fn entries_at(&self, pos: &Chess) -> PositionEntries {
+        let mut result = PositionEntries::default();
+        let Some(entries) = self.positions.get(&book_key(pos)) else {
+            return result;
+        };
+        let legal = legal_move_map(pos);
+        for entry in entries {
+            match legal.get(&entry.raw_move) {
+                Some(&mv) => result.moves.push((mv, entry.weight)),
+                None => result.illegal += 1,
+            }
+        }
+        result
+            .moves
+            .sort_by_key(|&(_, weight)| std::cmp::Reverse(weight));
+        result
     }
 
     /// Returns the legal book moves at `pos`, paired with their weights.
@@ -1584,7 +1977,7 @@ struct Searcher<'a> {
     initial_color: Color,
     extended_search: bool,
     book_trans_only: bool,
-    output: Option<BufWriter<File>>,
+    output: Option<&'a mut OutputFile>,
     line: u32,
     moves: Vec<Move>,
     probs: Vec<f64>,
@@ -1606,7 +1999,7 @@ impl<'a> Searcher<'a> {
     fn new(
         book: &'a BookIndex,
         spec: SearchSpec,
-        output: Option<BufWriter<File>>,
+        output: Option<&'a mut OutputFile>,
         cancel: &'a AtomicBool,
         progress: &'a mut dyn FnMut(SearchProgress),
     ) -> Self {
@@ -1660,10 +2053,6 @@ impl<'a> Searcher<'a> {
             self.stopped = true;
             self.cancelled_flag = true;
         }
-        if self.max_lines > 0 && self.line > self.max_lines {
-            self.stopped = true;
-            self.truncated = true;
-        }
     }
 
     /// Writes the current move stack and advances the line counter.
@@ -1672,6 +2061,12 @@ impl<'a> Searcher<'a> {
     /// is what makes the same traversal usable for info statistics.
     fn emit_line(&mut self, end: LineEnd) {
         if self.halted() {
+            return;
+        }
+        // Checked here so that a book with exactly `max_lines` lines is complete.
+        if self.max_lines > 0 && self.line > self.max_lines {
+            self.stopped = true;
+            self.truncated = true;
             return;
         }
         let line_number = self.line;
@@ -1684,11 +2079,6 @@ impl<'a> Searcher<'a> {
             {
                 self.error = Some(error.into());
             }
-        }
-
-        if self.max_lines > 0 && self.line > self.max_lines {
-            self.stopped = true;
-            self.truncated = true;
         }
     }
 
@@ -1848,13 +2238,10 @@ fn run_search(
     spec: SearchSpec,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(SearchProgress),
-    output: Option<BufWriter<File>>,
+    output: Option<&mut OutputFile>,
 ) -> Result<SearchResult> {
     let mut searcher = Searcher::new(book, spec, output, cancel, progress);
     let _ = searcher.search(&Chess::default(), spec.mode);
-    if let Some(output) = searcher.output.as_mut() {
-        output.flush()?;
-    }
     if let Some(error) = searcher.error.take() {
         return Err(error);
     }
@@ -1894,7 +2281,7 @@ pub struct DumpReport {
     pub file_size: u64,
     /// Wall-clock duration.
     pub elapsed: Duration,
-    /// `true` if `max_lines` stopped the traversal.
+    /// `true` if `max_lines` or the depth limit stopped the traversal.
     pub truncated: bool,
 }
 
@@ -1902,22 +2289,24 @@ pub struct DumpReport {
 ///
 /// The destination receives a header followed by one line per path through the
 /// book. Output is streamed through a buffered writer; only the UI preview is
-/// read back after completion. Cancellation leaves a partial file on disk so
-/// the user can inspect how far the traversal got.
+/// read back after completion. The destination is replaced only after a complete
+/// run; cancellation leaves an existing file untouched. Deep books need a thread
+/// with [`SEARCH_STACK_SIZE`].
 pub fn dump_book(
     options: &DumpOptions,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(SearchProgress),
 ) -> Result<DumpReport> {
     let started = Instant::now();
-    let book = BookIndex::load(&options.book)?;
+    let book = BookIndex::load(&options.book, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled());
     }
 
-    let file = File::create(&options.output)
-        .with_context(|| format!("creating {}", options.output.display()))?;
-    let mut writer = BufWriter::new(file);
+    if same_file(&options.output, &options.book) {
+        bail!("the text dump cannot overwrite the book");
+    }
+    let mut writer = OutputFile::create(&options.output)?;
     writeln!(
         writer,
         "Dump of \"{}\" for {}.",
@@ -1945,12 +2334,10 @@ pub fn dump_book(
         },
         cancel,
         progress,
-        Some(writer),
+        Some(&mut writer),
     )?;
 
-    let file_size = fs::metadata(&options.output)
-        .with_context(|| format!("reading size of {}", options.output.display()))?
-        .len();
+    let file_size = writer.commit()?;
     Ok(DumpReport {
         lines: result.lines,
         file_size,
@@ -2009,14 +2396,15 @@ pub struct InfoReport {
 /// Black. If `exact` is set, two additional extended traversals estimate how
 /// many positions are reachable only by ignoring a book move. Extended passes
 /// can be very large; `cancel` is polled throughout and the UI should present
-/// them as a long-running operation.
+/// them as a long-running operation. Deep books need a thread with
+/// [`SEARCH_STACK_SIZE`].
 pub fn info_book(
     options: &InfoOptions,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(SearchProgress),
 ) -> Result<InfoReport> {
     let started = Instant::now();
-    let book = BookIndex::load(&options.book)?;
+    let book = BookIndex::load(&options.book, cancel)?;
     if cancel.load(Ordering::Relaxed) {
         return Err(cancelled());
     }

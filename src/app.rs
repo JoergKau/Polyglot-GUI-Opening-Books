@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (c) 2026 Polyglot Studio contributors
 
-//! The application shell and the four tool screens.
+//! The application shell and the tool screens.
 //!
 //! # Structure
 //!
 //! Each screen owns a small form struct (`MakeForm`, `MergeForm`, `DumpForm`,
-//! `InfoForm`) and an optional last result. `Tab` selects the visible screen.
+//! `InfoForm`) and an optional last result. The explorer screen has its own module,
+//! `crate::explorer`. `Tab` selects the visible screen.
 //! [`PolyglotApp`] is the only stateful object; it also owns the activity log
 //! and at most one running job.
 //!
@@ -21,7 +22,12 @@
 //!
 //! `PolyglotApp::poll_job` drains those messages at the start of every frame.
 //! A finished job stores its report in the matching form, which makes results
-//! persist while the user switches tabs.
+//! persist while the user switches tabs. A worker that dies without a terminal
+//! message is reported as a failure, so the application never stays busy.
+//!
+//! Before a job replaces an existing file, `PolyglotApp::needs_overwrite_consent`
+//! asks the user. A confirmed start passes the accepted paths to the same
+//! `start_*` function, which repeats all checks.
 //!
 //! PGN validation and filtering run through the same worker pattern. The Make
 //! screen owns a `PgnFilterForm` and can run a dry-run audit, write a cleaned
@@ -42,7 +48,7 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,14 +59,16 @@ use eframe::egui::{
 };
 
 use crate::book::{
-    self, ColorFilter, DumpOptions, DumpReport, InfoOptions, InfoReport, MakeOptions, MakeProgress,
-    MakeReport, MergeReport, PgnAuditOptions, PgnAuditProgress, PgnAuditReport, PgnFilter,
-    ResultFilter, SearchProgress,
+    self, BookIndex, ColorFilter, DumpOptions, DumpReport, InfoOptions, InfoReport, MakeOptions,
+    MakeProgress, MakeReport, MergeInput, MergeMode, MergeOptions, MergeProgress, MergeReport,
+    PgnAuditOptions, PgnAuditProgress, PgnAuditReport, PgnFilter, ResultFilter, SearchProgress,
 };
+use crate::explorer::{Explorer, ExplorerAction};
+use crate::output::same_file;
 use crate::theme;
 use crate::widgets::{self, FieldMode, FileKind};
 
-/// The four book utilities exposed by the application.
+/// The book utilities exposed by the application.
 ///
 /// The enum is intentionally small and data-free; visual metadata lives in the
 /// helper methods below so adding a screen only requires one new match arm in
@@ -71,24 +79,36 @@ enum Tab {
     Merge,
     Dump,
     Info,
+    Explore,
 }
 
 impl Tab {
+    /// All screens in sidebar and shortcut order.
+    const ALL: [Self; 5] = [
+        Self::Make,
+        Self::Merge,
+        Self::Dump,
+        Self::Info,
+        Self::Explore,
+    ];
+
     fn title(self) -> &'static str {
         match self {
             Self::Make => "Make Book",
             Self::Merge => "Merge Books",
             Self::Dump => "Dump Book",
             Self::Info => "Info Book",
+            Self::Explore => "Explore Book",
         }
     }
 
     fn subtitle(self) -> &'static str {
         match self {
-            Self::Make => "Compile a PGN archive into a weighted Polyglot opening book.",
-            Self::Merge => "Combine two books, giving the first book priority on collisions.",
+            Self::Make => "Compile PGN files into a weighted Polyglot opening book.",
+            Self::Merge => "Combine two or more books by priority, by sum or by share.",
             Self::Dump => "Export the lines in a book for White or Black as readable SAN.",
             Self::Info => "Measure line coverage, isolated positions and transpositions.",
+            Self::Explore => "Play through a book and see its moves on the board.",
         }
     }
 
@@ -98,6 +118,7 @@ impl Tab {
             Self::Merge => "polyglot merge-book",
             Self::Dump => "polyglot dump-book",
             Self::Info => "polyglot info-book",
+            Self::Explore => "book explorer",
         }
     }
 
@@ -107,16 +128,18 @@ impl Tab {
             Self::Merge => "Merge Books",
             Self::Dump => "Dump Book",
             Self::Info => "Info Book",
+            Self::Explore => "Explore Book",
         }
     }
 
     /// A glyph from the embedded icon font.
     fn icon_glyph(self) -> &'static str {
         match self {
-            Self::Make => "\u{e03b}",  // book
-            Self::Merge => "\u{e07b}", // switch
-            Self::Dump => "\u{e056}",  // download
-            Self::Info => "\u{e05f}",  // bar-chart
+            Self::Make => "\u{e03b}",    // book
+            Self::Merge => "\u{e07b}",   // switch
+            Self::Dump => "\u{e056}",    // download
+            Self::Info => "\u{e05f}",    // bar-chart
+            Self::Explore => "\u{e012}", // study-board
         }
     }
 }
@@ -279,6 +302,24 @@ impl PgnFilterForm {
     }
 }
 
+/// One entry of the PGN source list.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PgnSource {
+    path: PathBuf,
+    /// Whether `path` is a folder that is searched for PGN files. Kept here so
+    /// that drawing the list does not touch the disk.
+    folder: bool,
+}
+
+impl From<PathBuf> for PgnSource {
+    fn from(path: PathBuf) -> Self {
+        Self {
+            folder: path.is_dir(),
+            path,
+        }
+    }
+}
+
 /// Editable state for the make-book screen.
 ///
 /// The form is cloned for one frame of rendering, then written back. This keeps
@@ -286,7 +327,7 @@ impl PgnFilterForm {
 /// plumbing.
 #[derive(Clone)]
 struct MakeForm {
-    pgn: String,
+    sources: Vec<PgnSource>,
     output: String,
     max_ply: u32,
     min_game: u32,
@@ -304,7 +345,7 @@ struct MakeForm {
 impl Default for MakeForm {
     fn default() -> Self {
         Self {
-            pgn: String::new(),
+            sources: Vec::new(),
             output: String::new(),
             max_ply: 40,
             min_game: 3,
@@ -321,14 +362,76 @@ impl Default for MakeForm {
     }
 }
 
+impl MakeForm {
+    /// Appends sources that are not in the list yet.
+    fn add_sources(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let before = derive_bin(&self.sources);
+        for path in paths {
+            if !self.sources.iter().any(|source| source.path == path) {
+                self.sources.push(path.into());
+            }
+        }
+        self.sources_changed(before);
+    }
+
+    /// Updates everything that depends on the sources. `suggested` is the output
+    /// name that was derived from the old list.
+    fn sources_changed(&mut self, suggested: String) {
+        self.audit_result = None;
+        self.audit_focus = false;
+        self.result = None;
+        self.output_path = None;
+        follow_input(&mut self.output, suggested, derive_bin(&self.sources));
+    }
+
+    /// The source list, or a message explaining why it cannot be used.
+    fn checked_sources(&self) -> Result<Vec<PathBuf>, String> {
+        if self.sources.is_empty() {
+            return Err("Add at least one PGN file or folder first.".to_owned());
+        }
+        match self.sources.iter().find(|source| !source.path.exists()) {
+            Some(missing) => Err(format!(
+                "The PGN source does not exist: {}",
+                missing.path.display()
+            )),
+            None => Ok(self
+                .sources
+                .iter()
+                .map(|source| source.path.clone())
+                .collect()),
+        }
+    }
+}
+
 /// Editable state for the merge-book screen.
 #[derive(Clone, Default)]
 struct MergeForm {
-    in1: String,
-    in2: String,
+    inputs: Vec<MergeInput>,
+    mode: MergeMode,
     output: String,
     result: Option<MergeReport>,
     output_path: Option<PathBuf>,
+}
+
+impl MergeForm {
+    /// Appends books that are not in the list yet.
+    fn add_books(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let before = derive_merge(&self.inputs);
+        for path in paths {
+            if !self.inputs.iter().any(|input| input.path == path) {
+                self.inputs.push(MergeInput { path, share: 1 });
+            }
+        }
+        self.inputs_changed(before);
+    }
+
+    /// Updates everything that depends on the inputs. `suggested` is the output
+    /// name that was derived from the old list.
+    fn inputs_changed(&mut self, suggested: String) {
+        self.result = None;
+        self.output_path = None;
+        follow_input(&mut self.output, suggested, derive_merge(&self.inputs));
+    }
 }
 
 /// Editable state for the dump-book screen.
@@ -339,6 +442,18 @@ struct DumpForm {
     color: shakmaty::Color,
     max_lines: u32,
     result: Option<DumpView>,
+}
+
+impl DumpForm {
+    /// Updates everything that depends on the book path. `before` is the old one.
+    fn book_changed(&mut self, before: &str) {
+        self.result = None;
+        follow_input(
+            &mut self.output,
+            derive_dump(before, self.color),
+            derive_dump(&self.book, self.color),
+        );
+    }
 }
 
 /// Presentation state kept after a dump job completes.
@@ -378,6 +493,7 @@ enum JobKind {
     Dump,
     Info,
     Audit,
+    Explore,
 }
 
 impl JobKind {
@@ -388,6 +504,7 @@ impl JobKind {
             Self::Dump => "Dumping lines",
             Self::Info => "Analysing book",
             Self::Audit => "Checking PGN",
+            Self::Explore => "Opening book",
         }
     }
 }
@@ -395,14 +512,14 @@ impl JobKind {
 /// Messages sent from a worker thread to the UI thread.
 ///
 /// Exactly one terminal event (`Done`, `Failed` or `Cancelled`) is sent per
-/// job. Phase and progress events may arrive in any order between them.
+/// job. Progress events may arrive before it.
 enum JobEvent {
-    /// Human-readable stage update.
-    Phase(String),
     /// PGN compilation progress.
     Make(MakeProgress),
     /// PGN audit progress.
     Audit(PgnAuditProgress),
+    /// Merge progress.
+    Merge(MergeProgress),
     /// Dump/info traversal progress.
     Search(SearchProgress),
     /// Successful completion.
@@ -423,6 +540,7 @@ enum JobResult {
     Dump(DumpReport, PathBuf, String),
     Info(InfoReport),
     Audit(PgnAuditReport),
+    Explore(BookIndex, PathBuf),
 }
 
 /// UI-side handle for a worker that is currently running.
@@ -433,8 +551,55 @@ struct RunningJob {
     rx: Receiver<JobEvent>,
     make_progress: Option<MakeProgress>,
     audit_progress: Option<PgnAuditProgress>,
+    merge_progress: Option<MergeProgress>,
     search_progress: Option<SearchProgress>,
     started: Instant,
+}
+
+impl RunningJob {
+    /// Finished share of the input between 0 and 1, if the total is known.
+    fn fraction(&self) -> Option<f32> {
+        let (done, total) = match self.kind {
+            JobKind::Make => self
+                .make_progress
+                .as_ref()
+                .map(|p| (p.bytes_read, p.bytes_total))?,
+            JobKind::Audit => self.audit_progress.map(|p| (p.bytes_read, p.bytes_total))?,
+            JobKind::Merge => self
+                .merge_progress
+                .map(|p| (p.entries_done, p.entries_total))?,
+            JobKind::Dump | JobKind::Info | JobKind::Explore => return None,
+        };
+        (total > 0).then(|| (done as f64 / total as f64).clamp(0.0, 1.0) as f32)
+    }
+}
+
+/// Estimates the time left from the speed so far.
+///
+/// Returns `None` while the estimate would still jump around, and at the end.
+fn time_left(elapsed: Duration, fraction: f32) -> Option<Duration> {
+    if elapsed < Duration::from_millis(1_500) || !(0.02..1.0).contains(&fraction) {
+        return None;
+    }
+    Some(elapsed.mul_f32((1.0 - fraction) / fraction))
+}
+
+fn format_time_left(left: Duration) -> String {
+    match left.as_secs() + 1 {
+        seconds @ 0..=59 => format!("about {seconds} s left"),
+        seconds @ 60..=3_599 => format!("about {} min left", (seconds + 30) / 60),
+        seconds => format!(
+            "about {} h {:02} min left",
+            seconds / 3_600,
+            seconds / 60 % 60
+        ),
+    }
+}
+
+/// A start request waiting for permission to replace existing files.
+struct OverwritePrompt {
+    kind: JobKind,
+    files: Vec<PathBuf>,
 }
 
 /// Severity used for the coloured activity-log dots.
@@ -474,6 +639,8 @@ enum UiAction {
     Audit,
     Open(PathBuf),
     Reveal(PathBuf),
+    /// Show a finished book in the explorer.
+    Explore(PathBuf),
 }
 
 /// Root application state.
@@ -487,9 +654,10 @@ pub struct PolyglotApp {
     merge: MergeForm,
     dump: DumpForm,
     info: InfoForm,
+    explorer: Explorer,
     job: Option<RunningJob>,
     log: Vec<LogEntry>,
-    pending_drop: Option<PathBuf>,
+    overwrite_prompt: Option<OverwritePrompt>,
     show_about: bool,
     /// Set when a job finishes so the next matching screen scrolls to its result.
     focus_result: Option<Tab>,
@@ -500,24 +668,29 @@ impl PolyglotApp {
     /// Creates the application, installs the theme and writes the first log line.
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
-        let mut app = Self {
-            tab: Tab::Make,
-            make: MakeForm::default(),
-            merge: MergeForm::default(),
-            dump: DumpForm::default(),
-            info: InfoForm::default(),
-            job: None,
-            log: Vec::new(),
-            pending_drop: None,
-            show_about: false,
-            focus_result: None,
-            started: Instant::now(),
-        };
+        let mut app = Self::with_defaults();
         app.log(
             LogLevel::Info,
             "Ready. Native Polyglot book engine — no UCI adapter required.",
         );
         app
+    }
+
+    fn with_defaults() -> Self {
+        Self {
+            tab: Tab::Make,
+            make: MakeForm::default(),
+            merge: MergeForm::default(),
+            dump: DumpForm::default(),
+            info: InfoForm::default(),
+            explorer: Explorer::default(),
+            job: None,
+            log: Vec::new(),
+            overwrite_prompt: None,
+            show_about: false,
+            focus_result: None,
+            started: Instant::now(),
+        }
     }
 
     /// Appends a timestamped message and bounds the log length.
@@ -534,18 +707,32 @@ impl PolyglotApp {
 
     /// Drains all currently available worker messages without blocking.
     fn poll_job(&mut self) {
-        let mut events = Vec::new();
-        if let Some(job) = &self.job {
-            while let Ok(event) = job.rx.try_recv() {
-                events.push(event);
-            }
-        }
-        if events.is_empty() {
+        let Some(job) = &self.job else {
             return;
-        }
+        };
+        let kind = job.kind;
+        let mut events = Vec::new();
+        let worker_gone = loop {
+            match job.rx.try_recv() {
+                Ok(event) => events.push(event),
+                Err(TryRecvError::Empty) => break false,
+                Err(TryRecvError::Disconnected) => break true,
+            }
+        };
         let mut finished = false;
         for event in events {
             self.handle_event(event, &mut finished);
+        }
+        if worker_gone && !finished {
+            // The worker panicked before it could send a terminal event.
+            finished = true;
+            self.log(
+                LogLevel::Error,
+                format!(
+                    "{} stopped because of an internal error. Existing output files were not changed.",
+                    kind.label()
+                ),
+            );
         }
         if finished {
             self.job = None;
@@ -558,11 +745,6 @@ impl PolyglotApp {
     /// afterwards so the activity banner disappears on the same frame.
     fn handle_event(&mut self, event: JobEvent, finished: &mut bool) {
         match event {
-            JobEvent::Phase(phase) => {
-                if let Some(job) = &mut self.job {
-                    job.phase = phase;
-                }
-            }
             JobEvent::Make(progress) => {
                 if let Some(job) = &mut self.job {
                     job.make_progress = Some(progress);
@@ -571,6 +753,11 @@ impl PolyglotApp {
             JobEvent::Audit(progress) => {
                 if let Some(job) = &mut self.job {
                     job.audit_progress = Some(progress);
+                }
+            }
+            JobEvent::Merge(progress) => {
+                if let Some(job) = &mut self.job {
+                    job.merge_progress = Some(progress);
                 }
             }
             JobEvent::Search(progress) => {
@@ -631,6 +818,7 @@ impl PolyglotApp {
                                 format!("Cleaned PGN written: {}.", cleaned.display()),
                             );
                         }
+                        self.forget_replaced_book(&path);
                         self.make.output_path = Some(path);
                         self.make.result = Some(report);
                         self.focus_result = Some(Tab::Make);
@@ -655,6 +843,7 @@ impl PolyglotApp {
                                 ),
                             );
                         }
+                        self.forget_replaced_book(&path);
                         self.merge.output_path = Some(path);
                         self.merge.result = Some(report);
                         self.focus_result = Some(Tab::Merge);
@@ -674,7 +863,7 @@ impl PolyglotApp {
                         if report.truncated {
                             self.log(
                                 LogLevel::Warn,
-                                "Line limit reached; dump output was truncated.",
+                                "Line or depth limit reached; dump output was truncated.",
                             );
                         }
                         self.dump.result = Some(DumpView {
@@ -702,6 +891,18 @@ impl PolyglotApp {
                         }
                         self.info.result = Some(report);
                         self.focus_result = Some(Tab::Info);
+                    }
+                    JobResult::Explore(index, path) => {
+                        self.log(
+                            LogLevel::Success,
+                            format!(
+                                "Opened {} — {} entries in {} positions.",
+                                path.display(),
+                                index.entries,
+                                index.distinct_positions
+                            ),
+                        );
+                        self.explorer.open(index, path);
                     }
                     JobResult::Audit(report) => {
                         self.log(
@@ -786,25 +987,83 @@ impl PolyglotApp {
             rx,
             make_progress: None,
             audit_progress: None,
+            merge_progress: None,
             search_progress: None,
             started: Instant::now(),
         });
         (tx, cancel)
     }
 
-    /// Validates the make-book form and spawns a compilation worker.
-    fn start_make(&mut self) {
-        let pgn = PathBuf::from(self.make.pgn.trim());
-        let output = PathBuf::from(self.make.output.trim());
-        if pgn.as_os_str().is_empty() || !pgn.is_file() {
-            self.log(LogLevel::Error, "Choose a readable PGN source file first.");
+    /// Runs a job on its own thread, with enough stack for deep book lines.
+    fn spawn_worker(&mut self, work: impl FnOnce() + Send + 'static) {
+        let spawned = thread::Builder::new()
+            .name("book-worker".to_owned())
+            .stack_size(book::SEARCH_STACK_SIZE)
+            .spawn(work);
+        if let Err(error) = spawned {
+            self.job = None;
+            self.log(
+                LogLevel::Error,
+                format!("Could not start the operation: {error}"),
+            );
+        }
+    }
+
+    /// Opens the overwrite dialog if a job would replace unconfirmed files.
+    ///
+    /// Output names are often derived from the input, so an existing book could
+    /// otherwise be replaced without the user ever having chosen that path.
+    /// Returns `true` if the job must wait for an answer.
+    fn needs_overwrite_consent(
+        &mut self,
+        kind: JobKind,
+        outputs: &[&Path],
+        confirmed: &[PathBuf],
+    ) -> bool {
+        let files: Vec<PathBuf> = outputs
+            .iter()
+            .filter(|path| path.exists() && !confirmed.iter().any(|file| file == *path))
+            .map(|path| path.to_path_buf())
+            .collect();
+        if files.is_empty() {
+            return false;
+        }
+        self.overwrite_prompt = Some(OverwritePrompt { kind, files });
+        true
+    }
+
+    /// Applies the answer given in the overwrite dialog.
+    fn answer_overwrite(&mut self, replace: bool) {
+        let Some(prompt) = self.overwrite_prompt.take() else {
+            return;
+        };
+        if !replace {
+            self.log(LogLevel::Info, "Nothing was started; existing files kept.");
             return;
         }
+        match prompt.kind {
+            JobKind::Make => self.start_make(&prompt.files),
+            JobKind::Audit => self.start_audit(&prompt.files),
+            JobKind::Merge => self.start_merge(&prompt.files),
+            JobKind::Dump => self.start_dump(&prompt.files),
+            JobKind::Info | JobKind::Explore => {}
+        }
+    }
+
+    /// Validates the make-book form and spawns a compilation worker.
+    ///
+    /// `confirmed` lists existing files that the user agreed to replace.
+    fn start_make(&mut self, confirmed: &[PathBuf]) {
+        let sources = match self.make.checked_sources() {
+            Ok(sources) => sources,
+            Err(error) => return self.log(LogLevel::Error, error),
+        };
+        let output = PathBuf::from(self.make.output.trim());
         if output.as_os_str().is_empty() {
             self.log(LogLevel::Error, "Choose an output .bin path first.");
             return;
         }
-        if output == pgn {
+        if sources.iter().any(|source| same_file(&output, source)) {
             self.log(
                 LogLevel::Error,
                 "The output book cannot overwrite the PGN source.",
@@ -837,14 +1096,14 @@ impl PolyglotApp {
             (!path.as_os_str().is_empty()).then_some(path)
         };
         if let Some(cleaned) = &cleaned_pgn {
-            if cleaned == &pgn {
+            if sources.iter().any(|source| same_file(cleaned, source)) {
                 self.log(
                     LogLevel::Error,
                     "The cleaned PGN cannot overwrite the source PGN.",
                 );
                 return;
             }
-            if cleaned == &output {
+            if same_file(cleaned, &output) {
                 self.log(
                     LogLevel::Error,
                     "The cleaned PGN and the book output must use different paths.",
@@ -862,9 +1121,15 @@ impl PolyglotApp {
             }
         }
 
+        let mut outputs = vec![output.as_path()];
+        outputs.extend(cleaned_pgn.as_deref());
+        if self.needs_overwrite_consent(JobKind::Make, &outputs, confirmed) {
+            return;
+        }
+
         let filter = self.make.filter.to_filter();
         let options = MakeOptions {
-            pgn: pgn.clone(),
+            sources,
             output: output.clone(),
             max_ply: self.make.max_ply,
             min_game: self.make.min_game,
@@ -884,7 +1149,10 @@ impl PolyglotApp {
         let (tx, cancel) = self.begin_job(JobKind::Make, "Scanning PGN games…");
         self.log(
             LogLevel::Info,
-            format!("Building book from {}…", pgn.display()),
+            format!(
+                "Building book from {}…",
+                describe_sources(&self.make.sources)
+            ),
         );
         if options.filter.is_active() {
             self.log(
@@ -893,7 +1161,7 @@ impl PolyglotApp {
             );
         }
 
-        thread::spawn(move || {
+        self.spawn_worker(move || {
             let progress_tx = tx.clone();
             let mut progress = move |update: MakeProgress| {
                 let _ = progress_tx.send(JobEvent::Make(update));
@@ -915,12 +1183,11 @@ impl PolyglotApp {
     }
 
     /// Validates the PGN and, when requested, writes a cleaned PGN.
-    fn start_audit(&mut self) {
-        let pgn = PathBuf::from(self.make.pgn.trim());
-        if !pgn.is_file() {
-            self.log(LogLevel::Error, "Choose a readable PGN source file first.");
-            return;
-        }
+    fn start_audit(&mut self, confirmed: &[PathBuf]) {
+        let sources = match self.make.checked_sources() {
+            Ok(sources) => sources,
+            Err(error) => return self.log(LogLevel::Error, error),
+        };
         if let Err(error) = self.make.filter.validate() {
             self.log(LogLevel::Error, error);
             return;
@@ -930,7 +1197,7 @@ impl PolyglotApp {
             (!path.as_os_str().is_empty()).then_some(path)
         };
         if let Some(cleaned) = &cleaned_pgn {
-            if cleaned == &pgn {
+            if sources.iter().any(|source| same_file(cleaned, source)) {
                 self.log(
                     LogLevel::Error,
                     "The cleaned PGN cannot overwrite the source PGN.",
@@ -948,8 +1215,13 @@ impl PolyglotApp {
             }
         }
 
+        let outputs: Vec<&Path> = cleaned_pgn.as_deref().into_iter().collect();
+        if self.needs_overwrite_consent(JobKind::Audit, &outputs, confirmed) {
+            return;
+        }
+
         let options = PgnAuditOptions {
-            pgn: pgn.clone(),
+            sources,
             filter: self.make.filter.to_filter(),
             deduplicate: self.make.filter.deduplicate,
             cleaned_pgn,
@@ -961,9 +1233,12 @@ impl PolyglotApp {
         self.log(
             LogLevel::Info,
             if options.cleaned_pgn.is_some() {
-                format!("Checking and cleaning {}…", pgn.display())
+                format!(
+                    "Checking and cleaning {}…",
+                    describe_sources(&self.make.sources)
+                )
             } else {
-                format!("Checking {}…", pgn.display())
+                format!("Checking {}…", describe_sources(&self.make.sources))
             },
         );
         if options.filter.is_active() {
@@ -973,7 +1248,7 @@ impl PolyglotApp {
             );
         }
 
-        thread::spawn(move || {
+        self.spawn_worker(move || {
             let progress_tx = tx.clone();
             let mut progress = move |update: PgnAuditProgress| {
                 let _ = progress_tx.send(JobEvent::Audit(update));
@@ -994,19 +1269,25 @@ impl PolyglotApp {
     }
 
     /// Validates the merge form and spawns a merge worker.
-    fn start_merge(&mut self) {
-        let in1 = PathBuf::from(self.merge.in1.trim());
-        let in2 = PathBuf::from(self.merge.in2.trim());
+    fn start_merge(&mut self, confirmed: &[PathBuf]) {
+        let inputs = self.merge.inputs.clone();
         let output = PathBuf::from(self.merge.output.trim());
-        if !in1.is_file() || !in2.is_file() {
-            self.log(LogLevel::Error, "Choose two readable .bin books to merge.");
+        if inputs.len() < 2 {
+            self.log(LogLevel::Error, "Add at least two .bin books to merge.");
+            return;
+        }
+        if let Some(missing) = inputs.iter().find(|input| !input.path.is_file()) {
+            self.log(
+                LogLevel::Error,
+                format!("The book cannot be read: {}", missing.path.display()),
+            );
             return;
         }
         if output.as_os_str().is_empty() {
             self.log(LogLevel::Error, "Choose an output .bin path first.");
             return;
         }
-        if output == in1 || output == in2 {
+        if inputs.iter().any(|input| same_file(&output, &input.path)) {
             self.log(
                 LogLevel::Error,
                 "The merged book must use a new path, not one of the inputs.",
@@ -1023,37 +1304,49 @@ impl PolyglotApp {
             }
         }
 
+        if self.needs_overwrite_consent(JobKind::Merge, &[&output], confirmed) {
+            return;
+        }
+
+        let options = MergeOptions {
+            inputs,
+            mode: self.merge.mode,
+            output: output.clone(),
+        };
         self.merge.result = None;
         self.merge.output_path = None;
         let (tx, cancel) = self.begin_job(JobKind::Merge, "Reading book entries…");
         self.log(
             LogLevel::Info,
             format!(
-                "Merging {} and {}…",
-                in1.file_name().unwrap_or_default().to_string_lossy(),
-                in2.file_name().unwrap_or_default().to_string_lossy()
+                "Merging {} books into {}…",
+                options.inputs.len(),
+                output.display()
             ),
         );
 
-        thread::spawn(move || {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = tx.send(JobEvent::Cancelled);
-                return;
-            }
-            let _ = tx.send(JobEvent::Phase("Merging positions…".to_owned()));
-            match book::merge_books(&in1, &in2, &output) {
+        self.spawn_worker(move || {
+            let progress_tx = tx.clone();
+            let mut progress = move |update: MergeProgress| {
+                let _ = progress_tx.send(JobEvent::Merge(update));
+            };
+            match book::merge_books(&options, &cancel, &mut progress) {
                 Ok(report) => {
                     let _ = tx.send(JobEvent::Done(JobResult::Merge(report, output)));
                 }
                 Err(error) => {
-                    let _ = tx.send(JobEvent::Failed(format!("{error:#}")));
+                    if book::is_cancelled(&error) {
+                        let _ = tx.send(JobEvent::Cancelled);
+                    } else {
+                        let _ = tx.send(JobEvent::Failed(format!("{error:#}")));
+                    }
                 }
             }
         });
     }
 
     /// Validates the dump form and spawns a line-generation worker.
-    fn start_dump(&mut self) {
+    fn start_dump(&mut self, confirmed: &[PathBuf]) {
         let input = PathBuf::from(self.dump.book.trim());
         let output = PathBuf::from(self.dump.output.trim());
         if !input.is_file() {
@@ -1067,7 +1360,7 @@ impl PolyglotApp {
             self.log(LogLevel::Error, "Choose an output .txt path first.");
             return;
         }
-        if output == input {
+        if same_file(&output, &input) {
             self.log(LogLevel::Error, "The text dump cannot overwrite the book.");
             return;
         }
@@ -1079,6 +1372,10 @@ impl PolyglotApp {
                 );
                 return;
             }
+        }
+
+        if self.needs_overwrite_consent(JobKind::Dump, &[&output], confirmed) {
+            return;
         }
 
         let options = DumpOptions {
@@ -1099,7 +1396,7 @@ impl PolyglotApp {
             format!("Dumping {side} lines from {}…", input.display()),
         );
 
-        thread::spawn(move || {
+        self.spawn_worker(move || {
             let progress_tx = tx.clone();
             let mut progress = move |update: SearchProgress| {
                 let _ = progress_tx.send(JobEvent::Search(update));
@@ -1145,7 +1442,7 @@ impl PolyglotApp {
             ),
         );
 
-        thread::spawn(move || {
+        self.spawn_worker(move || {
             let progress_tx = tx.clone();
             let mut progress = move |update: SearchProgress| {
                 let _ = progress_tx.send(JobEvent::Search(update));
@@ -1165,38 +1462,109 @@ impl PolyglotApp {
         });
     }
 
-    /// Routes a file dropped outside a specific file field to the active tab.
+    /// Loads a book for the explorer screen.
+    fn start_explore(&mut self, path: PathBuf) {
+        if self.job.is_some() {
+            self.log(
+                LogLevel::Warn,
+                "Wait for the running operation before opening a book.",
+            );
+            return;
+        }
+        if !path.is_file() {
+            self.log(
+                LogLevel::Error,
+                "Choose a readable Polyglot .bin book first.",
+            );
+            return;
+        }
+        let (tx, cancel) = self.begin_job(JobKind::Explore, "Reading book entries…");
+        self.spawn_worker(move || {
+            let _ = tx.send(match BookIndex::load(&path, &cancel) {
+                Ok(index) => JobEvent::Done(JobResult::Explore(index, path)),
+                Err(error) if book::is_cancelled(&error) => JobEvent::Cancelled,
+                Err(error) => JobEvent::Failed(format!("{error:#}")),
+            });
+        });
+    }
+
+    /// Switches to the explorer and opens `path` there.
+    fn explore(&mut self, path: PathBuf) {
+        self.tab = Tab::Explore;
+        self.explorer.path = path.display().to_string();
+        self.explorer.close();
+        self.start_explore(path);
+    }
+
+    /// Closes the explored book after its file was written again.
+    fn forget_replaced_book(&mut self, path: &Path) {
+        if self
+            .explorer
+            .loaded()
+            .is_some_and(|loaded| same_file(loaded, path))
+        {
+            self.explorer.close();
+        }
+    }
+
+    /// Assigns dropped files to the inputs of the active tab.
     ///
-    /// A drop on a concrete field is consumed by
-    /// [`widgets::file_field`] before this fallback runs.
-    fn assign_drop(&mut self, path: PathBuf) {
-        let display = path.display().to_string();
-        match self.tab {
-            Tab::Make => {
-                self.make.pgn = display.clone();
-                self.make.output = derive_bin(&display);
-            }
-            Tab::Merge => {
-                if self.merge.in1.trim().is_empty() {
-                    self.merge.in1 = display.clone();
-                    if self.merge.output.trim().is_empty() {
-                        self.merge.output = derive_merge(&display);
-                    }
-                } else {
-                    self.merge.in2 = display.clone();
-                }
-            }
-            Tab::Dump => {
-                self.dump.book = display.clone();
-                if self.dump.output.trim().is_empty() || is_auto_dump_name(&self.dump.output) {
-                    self.dump.output = derive_dump(&display, self.dump.color);
-                }
-            }
-            Tab::Info => {
-                self.info.book = display.clone();
+    /// Only the file type decides, because the window system does not report the
+    /// drop position. Lists are extended, single fields are replaced. Outputs
+    /// are never set this way.
+    fn assign_drops(&mut self, paths: Vec<PathBuf>) {
+        let (wrong_extension, expected, capacity) = match self.tab {
+            Tab::Make => ("bin", "PGN files or folders", usize::MAX),
+            Tab::Merge => ("pgn", "Polyglot .bin books", usize::MAX),
+            Tab::Dump | Tab::Info | Tab::Explore => ("pgn", "a Polyglot .bin book", 1),
+        };
+        let mut accepted = Vec::new();
+        for path in paths {
+            let unsuitable = if path.is_dir() {
+                self.tab != Tab::Make
+            } else {
+                path.extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case(wrong_extension))
+            };
+            if unsuitable {
+                self.log(
+                    LogLevel::Warn,
+                    format!("Ignored {}: this screen needs {expected}.", path.display()),
+                );
+            } else if accepted.len() == capacity {
+                self.log(
+                    LogLevel::Warn,
+                    format!("Ignored {}: too many files dropped.", path.display()),
+                );
+            } else {
+                accepted.push(path);
             }
         }
-        self.log(LogLevel::Info, format!("Imported {display}."));
+        for path in &accepted {
+            self.log(LogLevel::Info, format!("Imported {}.", path.display()));
+        }
+        if self.tab == Tab::Make && !accepted.is_empty() {
+            return self.make.add_sources(accepted);
+        }
+        if self.tab == Tab::Merge && !accepted.is_empty() {
+            return self.merge.add_books(accepted);
+        }
+        let Some(path) = accepted.pop() else {
+            return;
+        };
+        let name = path.display().to_string();
+        match self.tab {
+            Tab::Dump => {
+                let before = std::mem::replace(&mut self.dump.book, name);
+                self.dump.book_changed(&before);
+            }
+            Tab::Info => {
+                self.info.book = name;
+                self.info.result = None;
+            }
+            Tab::Explore => self.explore(path),
+            Tab::Make | Tab::Merge => {}
+        }
     }
 
     /// Opens the platform file manager with `path` selected.
@@ -1236,7 +1604,7 @@ impl PolyglotApp {
                 self.draw_logo(ui);
                 ui.add_space(26.0);
 
-                for tab in [Tab::Make, Tab::Merge, Tab::Dump, Tab::Info] {
+                for tab in Tab::ALL {
                     if self.nav_item(ui, tab) {
                         self.tab = tab;
                     }
@@ -1245,7 +1613,7 @@ impl PolyglotApp {
 
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     ui.label(
-                        RichText::new("v0.1.0  ·  wgpu / egui")
+                        RichText::new(concat!("v", env!("CARGO_PKG_VERSION"), "  ·  wgpu / egui"))
                             .size(10.5)
                             .color(theme::FAINT),
                     );
@@ -1497,9 +1865,7 @@ impl PolyglotApp {
                             Tab::Merge => self.merge_ui(ui),
                             Tab::Dump => self.dump_ui(ui),
                             Tab::Info => self.info_ui(ui),
-                        }
-                        if let Some(path) = self.pending_drop.take() {
-                            self.assign_drop(path);
+                            Tab::Explore => self.explore_ui(ui),
                         }
                         ui.add_space(18.0);
                     });
@@ -1541,6 +1907,7 @@ impl PolyglotApp {
     fn job_banner(&mut self, ui: &mut egui::Ui) {
         let mut cancel_clicked = false;
         if let Some(job) = &self.job {
+            let fraction = job.fraction();
             widgets::card(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.add(egui::Spinner::new().size(20.0).color(theme::ACCENT));
@@ -1578,7 +1945,10 @@ impl PolyglotApp {
                                     p.lines, p.nodes
                                 )
                             }),
-                            JobKind::Merge => Some("Merging position ranges…".to_owned()),
+                            JobKind::Merge => job.merge_progress.map(|p| {
+                                format!("{} of {} entries", p.entries_done, p.entries_total)
+                            }),
+                            JobKind::Explore => None,
                         };
                         ui.label(
                             RichText::new(detail.unwrap_or_else(|| job.phase.clone()))
@@ -1590,10 +1960,30 @@ impl PolyglotApp {
                         if widgets::danger_button(ui, "Cancel").clicked() {
                             cancel_clicked = true;
                         }
+                        if let Some(fraction) = fraction {
+                            ui.add_space(8.0);
+                            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.0} %", (fraction * 100.0).floor()))
+                                        .size(13.5)
+                                        .strong()
+                                        .color(theme::ACCENT),
+                                );
+                                let left = time_left(job.started.elapsed(), fraction);
+                                ui.label(theme::muted(if fraction >= 1.0 {
+                                    "Writing…".to_owned()
+                                } else {
+                                    left.map(format_time_left).unwrap_or_default()
+                                }));
+                            });
+                        }
                     });
                 });
                 ui.add_space(6.0);
-                activity_bar(ui);
+                match fraction {
+                    Some(fraction) if fraction < 1.0 => progress_bar(ui, fraction),
+                    _ => activity_bar(ui),
+                }
             });
         }
         if cancel_clicked {
@@ -1601,6 +1991,13 @@ impl PolyglotApp {
                 job.cancel.store(true, Ordering::Relaxed);
             }
             self.log(LogLevel::Warn, "Cancelling…");
+        }
+    }
+
+    /// Explorer screen, implemented in `crate::explorer`.
+    fn explore_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(ExplorerAction::Load(path)) = self.explorer.ui(ui, self.job.is_some()) {
+            self.start_explore(path);
         }
     }
 
@@ -1618,31 +2015,12 @@ impl PolyglotApp {
         let dedup_before = form.filter.deduplicate;
 
         widgets::card(ui, |ui| {
-            widgets::section_heading(ui, "Source & destination", None);
+            widgets::section_heading(ui, "Sources & destination", None);
             ui.add_space(2.0);
-            let pgn_changed = widgets::file_field(
-                ui,
-                "",
-                &mut form.pgn,
-                FileKind::Pgn,
-                FieldMode::Open,
-                &mut self.pending_drop,
-            );
-            if pgn_changed {
-                form.audit_result = None;
-                form.result = None;
-                form.output_path = None;
-                form.output = derive_bin(&form.pgn);
-            }
-            ui.add_space(2.0);
-            let output_changed = widgets::file_field(
-                ui,
-                "",
-                &mut form.output,
-                FileKind::Book,
-                FieldMode::Save,
-                &mut self.pending_drop,
-            );
+            source_list(ui, &mut form);
+            ui.add_space(6.0);
+            let output_changed =
+                widgets::file_field(ui, "", &mut form.output, FileKind::Book, FieldMode::Save);
             if output_changed {
                 form.result = None;
                 form.output_path = None;
@@ -1651,8 +2029,7 @@ impl PolyglotApp {
 
         ui.add_space(14.0);
 
-        let filter_rect =
-            pgn_filter_card(ui, &mut form, job_free, &mut self.pending_drop, &mut action);
+        let filter_rect = pgn_filter_card(ui, &mut form, job_free, &mut action);
         if form.filter.to_filter() != filter_before
             || form.filter.clean_output != clean_before
             || form.filter.validate_full != validate_before
@@ -1742,14 +2119,14 @@ impl PolyglotApp {
                     .on_hover_text("Abort on the first malformed or illegal game.");
             });
             ui.add_space(8.0);
-            let ready = job_free && !form.pgn.trim().is_empty() && !form.output.trim().is_empty();
+            let ready = job_free && !form.sources.is_empty() && !form.output.trim().is_empty();
             if widgets::primary_button(ui, "Build Polyglot Book", ready).clicked() {
                 action = Some(UiAction::Start);
             }
             if !ready {
                 ui.add_space(2.0);
                 ui.label(theme::muted(if job_free {
-                    "Choose a PGN source and an output path to continue."
+                    "Add a PGN source and choose an output path to continue."
                 } else {
                     "Another book operation is currently running."
                 }));
@@ -1814,6 +2191,7 @@ impl PolyglotApp {
                     );
                 });
                 ui.add_space(8.0);
+                widgets::key_value(ui, "PGN files", result.files.to_string());
                 widgets::key_value(ui, "Games read", result.games_read.to_string());
                 widgets::key_value(ui, "Games skipped", result.skipped.to_string());
                 widgets::key_value(ui, "Games filtered", result.filtered.to_string());
@@ -1849,6 +2227,9 @@ impl PolyglotApp {
                 if let Some(path) = &form.output_path {
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
+                        if widgets::small_button(ui, "Open in Explorer").clicked() {
+                            action = Some(UiAction::Explore(path.clone()));
+                        }
                         if ui
                             .add(
                                 egui::Button::new(
@@ -1920,10 +2301,11 @@ impl PolyglotApp {
 
         self.make = form;
         match action {
-            Some(UiAction::Start) => self.start_make(),
-            Some(UiAction::Audit) => self.start_audit(),
+            Some(UiAction::Start) => self.start_make(&[]),
+            Some(UiAction::Audit) => self.start_audit(&[]),
             Some(UiAction::Open(path)) => self.open(&path),
             Some(UiAction::Reveal(path)) => self.reveal(&path),
+            Some(UiAction::Explore(path)) => self.explore(path),
             None => {}
         }
         if audit_focus {
@@ -1938,7 +2320,7 @@ impl PolyglotApp {
         }
     }
 
-    /// Merge-book screen: two inputs, output and collision note.
+    /// Merge-book screen: input list, rule for shared positions and output.
     fn merge_ui(&mut self, ui: &mut egui::Ui) {
         let mut form = self.merge.clone();
         let job_free = self.job.is_none();
@@ -1946,32 +2328,48 @@ impl PolyglotApp {
         let focus_result = self.focus_result == Some(Tab::Merge);
 
         widgets::card(ui, |ui| {
+            widgets::section_heading(ui, "Input books", None);
+            ui.add_space(4.0);
+            merge_list(ui, &mut form);
+        });
+
+        ui.add_space(14.0);
+
+        widgets::card(ui, |ui| {
             widgets::section_heading(
                 ui,
-                "Input books",
-                Some("Both inputs must be Polyglot .bin books. The first book wins on collisions."),
+                "Positions found in several books",
+                Some("Positions that only one book knows are always copied unchanged."),
             );
             ui.add_space(4.0);
-            let changed1 = widgets::file_field(
-                ui,
-                "First book (priority)",
-                &mut form.in1,
-                FileKind::Book,
-                FieldMode::Open,
-                &mut self.pending_drop,
-            );
-            if changed1 && form.output.trim().is_empty() {
-                form.output = derive_merge(&form.in1);
+            let mode_before = form.mode;
+            ui.horizontal(|ui| {
+                widgets::segmented(
+                    ui,
+                    &mut form.mode,
+                    &[
+                        (MergeMode::Priority, "First book wins"),
+                        (MergeMode::Add, "Add weights"),
+                        (MergeMode::Blend, "Blend by share"),
+                    ],
+                );
+            });
+            if form.mode != mode_before {
+                form.result = None;
+                form.output_path = None;
             }
             ui.add_space(4.0);
-            widgets::file_field(
-                ui,
-                "Second book",
-                &mut form.in2,
-                FileKind::Book,
-                FieldMode::Open,
-                &mut self.pending_drop,
-            );
+            ui.label(theme::muted(match form.mode {
+                MergeMode::Priority => {
+                    "The topmost book that knows a position provides all of its moves."
+                }
+                MergeMode::Add => {
+                    "Weights of equal moves are added. Best for books built with the same settings."
+                }
+                MergeMode::Blend => {
+                    "Move probabilities are averaged by share, no matter how large the weights are."
+                }
+            }));
         });
 
         ui.add_space(14.0);
@@ -1985,20 +2383,16 @@ impl PolyglotApp {
                 &mut form.output,
                 FileKind::Book,
                 FieldMode::Save,
-                &mut self.pending_drop,
             );
             ui.add_space(8.0);
-            let ready = job_free
-                && !form.in1.trim().is_empty()
-                && !form.in2.trim().is_empty()
-                && !form.output.trim().is_empty();
+            let ready = job_free && form.inputs.len() >= 2 && !form.output.trim().is_empty();
             if widgets::primary_button(ui, "Merge Books", ready).clicked() {
                 action = Some(UiAction::Start);
             }
-            ui.add_space(2.0);
-            ui.label(theme::muted(
-                "On a collision, every move from the second book is discarded.",
-            ));
+            if form.inputs.len() < 2 {
+                ui.add_space(2.0);
+                ui.label(theme::muted("Add at least two books to continue."));
+            }
         });
 
         let result_top = ui.cursor().min;
@@ -2023,15 +2417,15 @@ impl PolyglotApp {
                     );
                     widgets::stat_card(
                         ui,
-                        &result.in1_entries.to_string(),
-                        "first book",
+                        &result.in_entries.iter().sum::<usize>().to_string(),
+                        "input entries",
                         theme::TEXT,
                         width,
                     );
                     widgets::stat_card(
                         ui,
-                        &result.in2_entries.to_string(),
-                        "second book",
+                        &result.shared_positions.to_string(),
+                        "shared positions",
                         theme::TEXT,
                         width,
                     );
@@ -2044,24 +2438,27 @@ impl PolyglotApp {
                     );
                 });
                 ui.add_space(8.0);
+                for (input, entries) in form.inputs.iter().zip(&result.in_entries) {
+                    let name = input.path.file_name().unwrap_or_default();
+                    widgets::key_value(
+                        ui,
+                        "Input",
+                        format!("{} — {entries} entries", name.to_string_lossy()),
+                    );
+                }
                 widgets::key_value(ui, "Variants", result.variants.join(", "));
                 widgets::key_value(ui, "File size", widgets::human_bytes(result.file_size));
                 if let Some(path) = &form.output_path {
                     widgets::key_value(ui, "Output", path.display().to_string());
                     ui.add_space(8.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new(reveal_label()).size(12.0).color(theme::TEXT),
-                            )
-                            .fill(theme::INPUT)
-                            .stroke(Stroke::new(1.0, theme::BORDER))
-                            .corner_radius(8),
-                        )
-                        .clicked()
-                    {
-                        action = Some(UiAction::Reveal(path.clone()));
-                    }
+                    ui.horizontal(|ui| {
+                        if widgets::small_button(ui, "Open in Explorer").clicked() {
+                            action = Some(UiAction::Explore(path.clone()));
+                        }
+                        if widgets::small_button(ui, reveal_label()).clicked() {
+                            action = Some(UiAction::Reveal(path.clone()));
+                        }
+                    });
                 }
             });
         }
@@ -2073,10 +2470,11 @@ impl PolyglotApp {
 
         self.merge = form;
         match action {
-            Some(UiAction::Start) => self.start_merge(),
+            Some(UiAction::Start) => self.start_merge(&[]),
             Some(UiAction::Audit) => {}
             Some(UiAction::Open(path)) => self.open(&path),
             Some(UiAction::Reveal(path)) => self.reveal(&path),
+            Some(UiAction::Explore(path)) => self.explore(path),
             None => {}
         }
         if focus_result {
@@ -2101,16 +2499,16 @@ impl PolyglotApp {
                 Some("Lines follow the chosen side's book moves; the other side may play any move that keeps a book continuation."),
             );
             ui.add_space(4.0);
+            let book_before = form.book.clone();
             let book_changed = widgets::file_field(
                 ui,
                 "Polyglot book (.bin)",
                 &mut form.book,
                 FileKind::Book,
                 FieldMode::Open,
-                &mut self.pending_drop,
             );
-            if book_changed && (form.output.trim().is_empty() || is_auto_dump_name(&form.output)) {
-                form.output = derive_dump(&form.book, form.color);
+            if book_changed {
+                form.book_changed(&book_before);
             }
             ui.add_space(6.0);
             ui.label(theme::muted("Side to follow"));
@@ -2123,10 +2521,12 @@ impl PolyglotApp {
                     (shakmaty::Color::Black, "Black"),
                 ],
             );
-            if form.color != old_color
-                && (form.output.trim().is_empty() || is_auto_dump_name(&form.output))
-            {
-                form.output = derive_dump(&form.book, form.color);
+            if form.color != old_color {
+                follow_input(
+                    &mut form.output,
+                    derive_dump(&form.book, old_color),
+                    derive_dump(&form.book, form.color),
+                );
             }
         });
 
@@ -2145,7 +2545,6 @@ impl PolyglotApp {
                 &mut form.output,
                 FileKind::Text,
                 FieldMode::Save,
-                &mut self.pending_drop,
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -2290,10 +2689,11 @@ impl PolyglotApp {
 
         self.dump = form;
         match action {
-            Some(UiAction::Start) => self.start_dump(),
+            Some(UiAction::Start) => self.start_dump(&[]),
             Some(UiAction::Audit) => {}
             Some(UiAction::Open(path)) => self.open(&path),
             Some(UiAction::Reveal(path)) => self.reveal(&path),
+            Some(UiAction::Explore(path)) => self.explore(path),
             None => {}
         }
         if focus_result {
@@ -2319,14 +2719,15 @@ impl PolyglotApp {
                 Some("Counts lines for White and Black plus positions not reachable through a book line."),
             );
             ui.add_space(4.0);
-            widgets::file_field(
+            if widgets::file_field(
                 ui,
                 "Polyglot book (.bin)",
                 &mut form.book,
                 FileKind::Book,
                 FieldMode::Open,
-                &mut self.pending_drop,
-            );
+            ) {
+                form.result = None;
+            }
             ui.add_space(6.0);
             ui.checkbox(
                 &mut form.exact,
@@ -2509,6 +2910,7 @@ impl PolyglotApp {
             Some(UiAction::Audit) => {}
             Some(UiAction::Open(path)) => self.open(&path),
             Some(UiAction::Reveal(path)) => self.reveal(&path),
+            Some(UiAction::Explore(path)) => self.explore(path),
             None => {}
         }
         if focus_result {
@@ -2526,8 +2928,9 @@ impl PolyglotApp {
             return;
         }
         let expected = match self.tab {
-            Tab::Make => "PGN game archive",
-            _ => "Polyglot .bin book",
+            Tab::Make => "PGN files or folders",
+            Tab::Merge => "Polyglot .bin books",
+            Tab::Dump | Tab::Info | Tab::Explore => "Polyglot .bin book",
         };
         let rect = ctx.content_rect();
         let painter = ctx.layer_painter(egui::LayerId::new(
@@ -2558,6 +2961,46 @@ impl PolyglotApp {
             theme::ACCENT,
         );
         ctx.request_repaint();
+    }
+
+    /// Asks before existing files are replaced. Escape and a click on the
+    /// backdrop count as "keep".
+    fn overwrite_dialog(&mut self, ctx: &egui::Context) {
+        let Some(prompt) = &self.overwrite_prompt else {
+            return;
+        };
+        let mut answer = None;
+        let modal = egui::Modal::new(Id::unique("overwrite_dialog")).show(ctx, |ui| {
+            ui.set_width(440.0);
+            ui.label(theme::heading(if prompt.files.len() == 1 {
+                "Replace existing file?"
+            } else {
+                "Replace existing files?"
+            }));
+            ui.add_space(4.0);
+            for file in &prompt.files {
+                ui.add(egui::Label::new(file.display().to_string()).wrap());
+            }
+            ui.add_space(4.0);
+            ui.label(theme::muted(
+                "The current contents are replaced once the operation has finished successfully.",
+            ));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if widgets::danger_button(ui, "Replace").clicked() {
+                    answer = Some(true);
+                }
+                if ui.button("Keep").clicked() {
+                    answer = Some(false);
+                }
+            });
+        });
+        if answer.is_none() && modal.should_close() {
+            answer = Some(false);
+        }
+        if let Some(replace) = answer {
+            self.answer_overwrite(replace);
+        }
     }
 
     /// Draws the small about window and keeps its open state in sync.
@@ -2621,30 +3064,31 @@ impl eframe::App for PolyglotApp {
         let ctx = ui.ctx().clone();
         self.poll_job();
 
-        let dropped = ctx.input(|input| {
+        let dropped: Vec<PathBuf> = ctx.input(|input| {
             input
                 .raw
                 .dropped_files
                 .iter()
                 .map(|file| file.path().to_path_buf())
-                .next()
+                .collect()
         });
-        if let Some(path) = dropped {
-            self.pending_drop = Some(path);
+        // An open question must not have its form changed underneath it.
+        if !dropped.is_empty() && self.overwrite_prompt.is_none() {
+            self.assign_drops(dropped);
         }
 
         if ctx.input(|input| input.modifiers.command) {
-            if ctx.input(|input| input.key_pressed(egui::Key::Num1)) {
-                self.tab = Tab::Make;
-            }
-            if ctx.input(|input| input.key_pressed(egui::Key::Num2)) {
-                self.tab = Tab::Merge;
-            }
-            if ctx.input(|input| input.key_pressed(egui::Key::Num3)) {
-                self.tab = Tab::Dump;
-            }
-            if ctx.input(|input| input.key_pressed(egui::Key::Num4)) {
-                self.tab = Tab::Info;
+            let keys = [
+                egui::Key::Num1,
+                egui::Key::Num2,
+                egui::Key::Num3,
+                egui::Key::Num4,
+                egui::Key::Num5,
+            ];
+            for (tab, key) in Tab::ALL.into_iter().zip(keys) {
+                if ctx.input(|input| input.key_pressed(key)) {
+                    self.tab = tab;
+                }
             }
         }
 
@@ -2653,10 +3097,140 @@ impl eframe::App for PolyglotApp {
         self.central(ui);
         self.drop_overlay(&ctx);
         self.about_window(&ctx);
+        self.overwrite_dialog(&ctx);
 
         if self.job.is_some() {
             ctx.request_repaint_after(Duration::from_millis(80));
         }
+    }
+}
+
+/// Names the sources for the activity log.
+fn describe_sources(sources: &[PgnSource]) -> String {
+    match sources {
+        [source] => source.path.display().to_string(),
+        _ => format!("{} sources", sources.len()),
+    }
+}
+
+/// Lays out the rows of a path list; long lists scroll on their own.
+fn list_area(ui: &mut egui::Ui, id: &str, rows: impl FnOnce(&mut egui::Ui)) {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(210.0)
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 5.0;
+            rows(ui);
+        });
+}
+
+/// Editable list of PGN files and folders.
+fn source_list(ui: &mut egui::Ui, form: &mut MakeForm) {
+    let mut added = Vec::new();
+    let mut removed = None;
+    if form.sources.is_empty() {
+        let text = "Choose PGN files, or drop files and folders here";
+        if widgets::empty_list(ui, FileKind::Pgn, text).clicked() {
+            added = widgets::choose_files(FileKind::Pgn);
+        }
+    } else {
+        list_area(ui, "pgn_sources", |ui| {
+            for (index, source) in form.sources.iter().enumerate() {
+                if widgets::path_row(ui, &source.path, source.folder, |_| {}) {
+                    removed = Some(index);
+                }
+            }
+        });
+    }
+    let mut clear = false;
+    ui.horizontal(|ui| {
+        if widgets::small_button(ui, "Add PGN files…").clicked() {
+            added = widgets::choose_files(FileKind::Pgn);
+        }
+        if widgets::small_button(ui, "Add folder…")
+            .on_hover_text("All .pgn files in the folder and its subfolders are read.")
+            .clicked()
+        {
+            added.extend(widgets::choose_folder());
+        }
+        clear = form.sources.len() > 1 && widgets::small_button(ui, "Clear").clicked();
+    });
+    if !added.is_empty() {
+        form.add_sources(added);
+    }
+    if clear || removed.is_some() {
+        let before = derive_bin(&form.sources);
+        match removed {
+            Some(index) if !clear => {
+                form.sources.remove(index);
+            }
+            _ => form.sources.clear(),
+        }
+        form.sources_changed(before);
+    }
+}
+
+/// Editable list of the books to merge.
+fn merge_list(ui: &mut egui::Ui, form: &mut MergeForm) {
+    let mut added = Vec::new();
+    let mut removed = None;
+    let mut raised = None;
+    let mut share_changed = false;
+    if form.inputs.is_empty() {
+        let text = "Choose Polyglot books, or drop them here";
+        if widgets::empty_list(ui, FileKind::Book, text).clicked() {
+            added = widgets::choose_files(FileKind::Book);
+        }
+    } else {
+        let mode = form.mode;
+        list_area(ui, "merge_inputs", |ui| {
+            for (index, input) in form.inputs.iter_mut().enumerate() {
+                let share = &mut input.share;
+                let remove = widgets::path_row(ui, &input.path, false, |ui| match mode {
+                    MergeMode::Blend => {
+                        share_changed |= ui
+                            .add(egui::DragValue::new(share).range(1..=100).speed(0.1))
+                            .on_hover_text("Influence relative to the other books.")
+                            .changed();
+                        ui.label(theme::muted("Share"));
+                    }
+                    MergeMode::Priority if index > 0 => {
+                        if widgets::small_button(ui, "Move up")
+                            .on_hover_text("Books further up win.")
+                            .clicked()
+                        {
+                            raised = Some(index);
+                        }
+                    }
+                    MergeMode::Priority | MergeMode::Add => {}
+                });
+                if remove {
+                    removed = Some(index);
+                }
+            }
+        });
+    }
+    let mut clear = false;
+    ui.horizontal(|ui| {
+        if widgets::small_button(ui, "Add books…").clicked() {
+            added = widgets::choose_files(FileKind::Book);
+        }
+        clear = form.inputs.len() > 1 && widgets::small_button(ui, "Clear").clicked();
+    });
+    if !added.is_empty() {
+        form.add_books(added);
+    }
+    if clear || share_changed || removed.is_some() || raised.is_some() {
+        let before = derive_merge(&form.inputs);
+        if clear {
+            form.inputs.clear();
+        } else if let Some(index) = removed {
+            form.inputs.remove(index);
+        } else if let Some(index) = raised {
+            form.inputs.swap(index - 1, index);
+        }
+        form.inputs_changed(before);
     }
 }
 
@@ -2669,7 +3243,6 @@ fn pgn_filter_card(
     ui: &mut egui::Ui,
     form: &mut MakeForm,
     job_free: bool,
-    pending_drop: &mut Option<PathBuf>,
     action: &mut Option<UiAction>,
 ) -> egui::Rect {
     let mut audit_rect: Option<egui::Rect> = None;
@@ -2846,7 +3419,6 @@ fn pgn_filter_card(
                     &mut form.filter.clean_output,
                     FileKind::Pgn,
                     FieldMode::Save,
-                    pending_drop,
                 );
                 ui.label(theme::muted(
                     "Comments, NAGs and variations are always removed from the cleaned file.",
@@ -2854,7 +3426,7 @@ fn pgn_filter_card(
 
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let ready = job_free && !form.pgn.trim().is_empty();
+                    let ready = job_free && !form.sources.is_empty();
                     let check_label = if form.filter.clean_output.trim().is_empty() {
                         "Check PGN"
                     } else {
@@ -3023,6 +3595,16 @@ fn pgn_filter_card(
     audit_rect.unwrap_or(card.response.rect)
 }
 
+/// Bar for jobs that know how much of their input is done.
+fn progress_bar(ui: &mut egui::Ui, fraction: f32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(2), theme::BORDER_SOFT);
+    let mut bar = rect;
+    bar.set_width(rect.width() * fraction);
+    painter.rect_filled(bar, CornerRadius::same(2), theme::ACCENT);
+}
+
 /// Animated indeterminate activity bar for jobs that have no total.
 fn activity_bar(ui: &mut egui::Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 4.0), Sense::hover());
@@ -3133,24 +3715,29 @@ fn raw_info_report(report: &InfoReport) -> String {
     out
 }
 
-fn derive_bin(pgn: &str) -> String {
-    let path = Path::new(pgn.trim());
-    if path.as_os_str().is_empty() {
+/// Suggests a book next to the first source.
+fn derive_bin(sources: &[PgnSource]) -> String {
+    let Some(PgnSource { path, folder }) = sources.first() else {
         return String::new();
-    }
-    path.with_extension("bin").display().to_string()
+    };
+    let name = if *folder {
+        path.file_name()
+    } else {
+        path.file_stem()
+    };
+    let name = name.unwrap_or("book".as_ref()).to_string_lossy();
+    path.with_file_name(format!("{name}.bin"))
+        .display()
+        .to_string()
 }
 
-fn derive_merge(book: &str) -> String {
-    let path = Path::new(book.trim());
-    if path.as_os_str().is_empty() {
+/// Suggests a merged book next to the first input.
+fn derive_merge(inputs: &[MergeInput]) -> String {
+    let Some(MergeInput { path, .. }) = inputs.first() else {
         return String::new();
-    }
-    let stem = path
-        .file_stem()
-        .map(|stem| stem.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "merged".to_owned());
-    path.with_file_name(format!("{stem}-merged.bin"))
+    };
+    let stem = path.file_stem().unwrap_or("books".as_ref());
+    path.with_file_name(format!("{}-merged.bin", stem.to_string_lossy()))
         .display()
         .to_string()
 }
@@ -3172,12 +3759,14 @@ fn derive_dump(book: &str, color: shakmaty::Color) -> String {
     .to_string()
 }
 
-fn is_auto_dump_name(path: &str) -> bool {
-    let name = Path::new(path)
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    name.ends_with("_white.txt") || name.ends_with("_black.txt")
+/// Replaces a suggested output name when its input changes.
+///
+/// `suggested` is the name derived from the old input. Any other text was
+/// chosen by the user and is kept.
+fn follow_input(output: &mut String, suggested: String, replacement: String) {
+    if output.trim().is_empty() || *output == suggested {
+        *output = replacement;
+    }
 }
 
 fn read_preview(path: &Path) -> String {
@@ -3245,6 +3834,48 @@ fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Opens `path` through the Windows shell, without a command interpreter.
+///
+/// On failure the shell's error code (32 or less) is returned.
+#[cfg(target_os = "windows")]
+fn shell_open(path: &Path) -> Result<(), usize> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            window: *mut c_void,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            show: i32,
+        ) -> *mut c_void;
+    }
+    const SW_SHOWNORMAL: i32 = 1;
+
+    let file: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: `file` is NUL-terminated and outlives the call. The API documents
+    // null as "use the default" for all other pointers.
+    let code = unsafe {
+        ShellExecuteW(
+            ptr::null_mut(),
+            ptr::null(),
+            file.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    } as usize;
+    if code > 32 {
+        Ok(())
+    } else {
+        Err(code)
+    }
+}
+
 fn open_with_default_app(path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -3256,12 +3887,8 @@ fn open_with_default_app(path: &Path) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(path)
-            .spawn()
-            .map(|_| ())
-            .map_err(|error| format!("Could not open file: {error}"))
+        // `cmd /C start` would run anything after an `&` in the file name.
+        shell_open(path).map_err(|code| format!("Could not open file (Windows error {code})"))
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
@@ -3270,5 +3897,416 @@ fn open_with_default_app(path: &Path) -> Result<(), String> {
             .spawn()
             .map(|_| ())
             .map_err(|error| format!("Could not open file: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    const GAME: &str = "[Event \"A\"]\n[Result \"1-0\"]\n\n1. e4 e5 2. Nf3 1-0\n\n";
+
+    fn folder(name: &str) -> PathBuf {
+        let folder =
+            std::env::temp_dir().join(format!("polyglot-studio-app-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    fn make_app(folder: &Path) -> PolyglotApp {
+        let pgn = folder.join("games.pgn");
+        fs::write(&pgn, GAME).unwrap();
+        let mut app = PolyglotApp::with_defaults();
+        app.make.add_sources([pgn]);
+        app.make.min_game = 1;
+        app
+    }
+
+    fn wait(app: &mut PolyglotApp) {
+        let started = Instant::now();
+        while app.job.is_some() {
+            assert!(started.elapsed() < Duration::from_secs(20), "job is stuck");
+            app.poll_job();
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn twice(book: &str) -> Vec<MergeInput> {
+        let input = MergeInput {
+            path: book.into(),
+            share: 1,
+        };
+        vec![input.clone(), input]
+    }
+
+    fn logged(app: &PolyglotApp, text: &str) -> bool {
+        app.log.iter().any(|entry| entry.message.contains(text))
+    }
+
+    #[test]
+    fn existing_book_is_replaced_only_after_consent() {
+        let folder = folder("consent");
+        let mut app = make_app(&folder);
+        let book = folder.join("games.bin");
+        fs::write(&book, "precious").unwrap();
+
+        app.start_make(&[]);
+        assert!(app.job.is_none());
+        assert_eq!(
+            app.overwrite_prompt.as_ref().unwrap().files.as_slice(),
+            std::slice::from_ref(&book)
+        );
+
+        app.answer_overwrite(false);
+        assert!(app.job.is_none() && app.overwrite_prompt.is_none());
+        assert_eq!(fs::read(&book).unwrap(), b"precious");
+
+        app.start_make(&[]);
+        app.answer_overwrite(true);
+        assert!(app.overwrite_prompt.is_none());
+        wait(&mut app);
+        assert!(app.make.result.is_some());
+        assert_ne!(fs::read(&book).unwrap(), b"precious");
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn new_output_starts_without_a_question() {
+        let folder = folder("new-output");
+        let mut app = make_app(&folder);
+        app.start_make(&[]);
+        assert!(app.overwrite_prompt.is_none() && app.job.is_some());
+        wait(&mut app);
+        assert!(folder.join("games.bin").is_file());
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn every_writing_job_asks_before_replacing() {
+        let folder = folder("all-jobs");
+        let mut app = make_app(&folder);
+        app.start_make(&[]);
+        wait(&mut app);
+        let book = folder.join("games.bin").display().to_string();
+        let old = folder.join("old");
+        fs::write(&old, "precious").unwrap();
+        let old_name = old.display().to_string();
+
+        app.make.filter.clean_output = old_name.clone();
+        app.start_audit(&[]);
+        assert_eq!(app.overwrite_prompt.take().unwrap().kind, JobKind::Audit);
+
+        // A second existing file needs its own consent.
+        app.start_make(&[folder.join("games.bin")]);
+        assert_eq!(
+            app.overwrite_prompt.take().unwrap().files.as_slice(),
+            std::slice::from_ref(&old)
+        );
+
+        app.merge.inputs = twice(&book);
+        app.merge.output = old_name.clone();
+        app.start_merge(&[]);
+        assert_eq!(app.overwrite_prompt.take().unwrap().kind, JobKind::Merge);
+
+        app.dump.book = book;
+        app.dump.output = old_name;
+        app.start_dump(&[]);
+        assert_eq!(app.overwrite_prompt.take().unwrap().kind, JobKind::Dump);
+
+        assert!(app.job.is_none());
+        assert_eq!(fs::read(&old).unwrap(), b"precious");
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn overwrite_dialog_is_drawn_and_escape_keeps_the_file() {
+        let folder = folder("dialog");
+        let mut app = make_app(&folder);
+        let book = folder.join("games.bin");
+        fs::write(&book, "precious").unwrap();
+        app.start_make(&[]);
+
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let frame = |app: &mut PolyglotApp, input| {
+            let mut output = ctx.run_ui(input, |ui| app.overwrite_dialog(&ui.ctx().clone()));
+            // Nothing is painted, so the font textures are discarded.
+            output.textures_delta.clear();
+        };
+        frame(&mut app, egui::RawInput::default());
+        frame(&mut app, egui::RawInput::default());
+        assert!(app.overwrite_prompt.is_some());
+
+        let escape = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        frame(&mut app, escape);
+        assert!(app.overwrite_prompt.is_none() && app.job.is_none());
+        assert_eq!(fs::read(&book).unwrap(), b"precious");
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn dropped_files_are_assigned_by_type() {
+        let mut app = PolyglotApp::with_defaults();
+        let drop = |app: &mut PolyglotApp, names: &[&str]| {
+            app.assign_drops(names.iter().map(PathBuf::from).collect());
+        };
+
+        drop(&mut app, &["x/book.bin", "x/a.PGN", "x/b.pgn"]);
+        drop(&mut app, &["x/a.PGN", "x/c.pgn"]);
+        let sources: Vec<_> = app.make.sources.iter().map(|s| s.path.as_path()).collect();
+        let expected = ["x/a.PGN", "x/b.pgn", "x/c.pgn"].map(Path::new);
+        assert_eq!(sources, expected);
+        assert!(logged(&app, "Ignored x/book.bin"));
+
+        app.tab = Tab::Merge;
+        drop(&mut app, &["a.pgn", "a.bin"]);
+        drop(&mut app, &["b.bin", "c.bin"]);
+        let books: Vec<_> = app.merge.inputs.iter().map(|i| i.path.as_path()).collect();
+        assert_eq!(books, ["a.bin", "b.bin", "c.bin"].map(Path::new));
+        assert_eq!(app.merge.output, "a-merged.bin");
+        let folder = std::env::temp_dir();
+        app.assign_drops(vec![folder.clone()]);
+        assert_eq!(app.merge.inputs.len(), 3);
+        app.tab = Tab::Make;
+        app.assign_drops(vec![folder.clone()]);
+        assert!(app.make.sources.last().unwrap().folder);
+
+        app.tab = Tab::Info;
+        drop(&mut app, &["games.pgn"]);
+        assert!(app.info.book.is_empty());
+        drop(&mut app, &["g.bin"]);
+        assert_eq!(app.info.book, "g.bin");
+    }
+
+    #[test]
+    fn only_suggested_output_names_follow_the_input() {
+        let mut app = PolyglotApp::with_defaults();
+        app.assign_drops(vec!["a.pgn".into()]);
+        assert_eq!(app.make.output, "a.bin");
+        let before = derive_bin(&app.make.sources);
+        app.make.sources = vec![PathBuf::from("b.pgn").into()];
+        app.make.sources_changed(before);
+        assert_eq!(app.make.output, "b.bin");
+        app.make.output = "mine.bin".to_owned();
+        app.assign_drops(vec!["c.pgn".into()]);
+        assert_eq!(app.make.output, "mine.bin");
+
+        app.tab = Tab::Dump;
+        app.assign_drops(vec!["a.bin".into()]);
+        assert_eq!(app.dump.output, "a_white.txt");
+        app.dump.output = "my_white.txt".to_owned();
+        app.assign_drops(vec!["b.bin".into()]);
+        assert_eq!(app.dump.output, "my_white.txt");
+    }
+
+    #[test]
+    fn a_new_source_clears_old_results() {
+        let folder = folder("stale");
+        let mut app = make_app(&folder);
+        app.start_make(&[]);
+        wait(&mut app);
+        app.start_audit(&[]);
+        wait(&mut app);
+        assert!(app.make.result.is_some() && app.make.audit_result.is_some());
+        app.assign_drops(vec!["other.pgn".into()]);
+        assert!(app.make.result.is_none() && app.make.audit_result.is_none());
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn cancelled_merge_keeps_the_old_book() {
+        let folder = folder("merge-cancel");
+        let mut app = make_app(&folder);
+        app.start_make(&[]);
+        wait(&mut app);
+        let old = folder.join("old.bin");
+        fs::write(&old, "precious").unwrap();
+        let cancel = AtomicBool::new(true);
+        let book = folder.join("games.bin");
+        let options = MergeOptions {
+            inputs: twice(&book.display().to_string()),
+            mode: MergeMode::Add,
+            output: old.clone(),
+        };
+        let error = book::merge_books(&options, &cancel, &mut |_| {}).unwrap_err();
+        assert!(book::is_cancelled(&error));
+        assert_eq!(fs::read(&old).unwrap(), b"precious");
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    /// A legal game that never repeats a position, so its line is not cut short.
+    fn long_game(plies: usize) -> String {
+        use shakmaty::{san::SanPlus, Chess, Position};
+        let mut seed = 1u64;
+        'game: loop {
+            let mut position = Chess::default();
+            let mut seen = std::collections::HashSet::new();
+            let mut text = String::new();
+            for _ in 0..plies {
+                let mut moves = position.legal_moves();
+                moves.retain(|mv| {
+                    let mut next = position.clone();
+                    next.play_unchecked(*mv);
+                    !seen.contains(&book::book_key(&next)) && !next.legal_moves().is_empty()
+                });
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if moves.is_empty() {
+                    continue 'game;
+                }
+                let mv = moves[(seed % moves.len() as u64) as usize];
+                let san = SanPlus::from_move_and_play_unchecked(&mut position, mv);
+                text.push_str(&format!("{san}\n"));
+                seen.insert(book::book_key(&position));
+            }
+            return text + "1/2-1/2\n";
+        }
+    }
+
+    #[test]
+    fn exact_analysis_of_a_very_deep_book_does_not_overflow_the_stack() {
+        let folder = folder("deep");
+        let mut app = make_app(&folder);
+        fs::write(folder.join("games.pgn"), long_game(1_020)).unwrap();
+        app.make.max_ply = 1_024;
+        app.start_make(&[]);
+        wait(&mut app);
+        app.info.book = folder.join("games.bin").display().to_string();
+        app.info.exact = true;
+        app.start_info();
+        wait(&mut app);
+        let report = app.info.result.as_ref().expect("analysis succeeds");
+        assert_eq!((report.positions_total, report.truncated), (1_020, false));
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn every_screen_is_drawn_with_and_without_results() {
+        let folder = folder("screens");
+        let mut app = make_app(&folder);
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let draw_all = |app: &mut PolyglotApp| {
+            for tab in Tab::ALL {
+                app.tab = tab;
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.sidebar(ui);
+                    app.activity_panel(ui);
+                    app.central(ui);
+                });
+                output.textures_delta.clear();
+            }
+        };
+        draw_all(&mut app);
+
+        let book = folder.join("games.bin").display().to_string();
+        app.start_make(&[]);
+        draw_all(&mut app);
+        wait(&mut app);
+        app.start_audit(&[]);
+        wait(&mut app);
+        app.merge.inputs = twice(&book);
+        app.merge.output = derive_merge(&app.merge.inputs);
+        app.start_merge(&[]);
+        wait(&mut app);
+        app.dump.output = derive_dump(&book, app.dump.color);
+        app.dump.book = book.clone();
+        app.start_dump(&[]);
+        wait(&mut app);
+        app.info.book = book.clone();
+        app.start_info();
+        wait(&mut app);
+        app.start_explore(book.into());
+        wait(&mut app);
+        draw_all(&mut app);
+        // Drawing must not discard results.
+        assert!(app.make.result.is_some() && app.make.audit_result.is_some());
+        assert!(app.merge.result.is_some() && app.dump.result.is_some());
+        assert!(app.info.result.is_some() && app.explorer.loaded().is_some());
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn rebuilding_a_book_closes_it_in_the_explorer() {
+        let folder = folder("explore");
+        let mut app = make_app(&folder);
+        let book = folder.join("games.bin");
+        app.start_make(&[]);
+        wait(&mut app);
+        app.explore(book.clone());
+        wait(&mut app);
+        assert_eq!(app.tab, Tab::Explore);
+        assert_eq!(app.explorer.loaded(), Some(book.as_path()));
+        app.start_make(&[book]);
+        wait(&mut app);
+        assert!(app.explorer.loaded().is_none());
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_folder_is_a_source_and_names_the_book() {
+        let parent = folder("folder-source");
+        let games = parent.join("my.games");
+        fs::create_dir(&games).unwrap();
+        let mut app = make_app(&games);
+        app.make.sources = vec![games.clone().into()];
+        app.make.output = derive_bin(&app.make.sources);
+        assert_eq!(
+            app.make.output,
+            parent.join("my.games.bin").display().to_string()
+        );
+        app.start_make(&[]);
+        wait(&mut app);
+        assert_eq!(app.make.result.as_ref().unwrap().games_used, 1);
+        let _ = fs::remove_dir_all(parent);
+    }
+
+    #[test]
+    fn remaining_time_is_estimated_from_the_speed_so_far() {
+        let seconds = Duration::from_secs;
+        assert_eq!(time_left(seconds(10), 0.25), Some(seconds(30)));
+        assert_eq!(time_left(seconds(1), 0.5), None);
+        assert_eq!(time_left(seconds(10), 0.01), None);
+        assert_eq!(time_left(seconds(10), 1.0), None);
+        assert_eq!(format_time_left(seconds(29)), "about 30 s left");
+        assert_eq!(format_time_left(seconds(299)), "about 5 min left");
+        assert_eq!(format_time_left(seconds(7_379)), "about 2 h 03 min left");
+    }
+
+    #[test]
+    fn dead_worker_releases_the_application() {
+        let mut app = PolyglotApp::with_defaults();
+        let (tx, _cancel) = app.begin_job(JobKind::Merge, "Merging…");
+        app.poll_job();
+        assert!(app.job.is_some(), "a silent worker is still running");
+        tx.send(JobEvent::Merge(MergeProgress::default())).unwrap();
+        // A panicking worker drops its sender without a terminal event.
+        drop(tx);
+        app.poll_job();
+        assert!(app.job.is_none());
+        assert!(logged(&app, "internal error"));
+    }
+
+    #[test]
+    fn finished_worker_is_not_reported_as_dead() {
+        let mut app = PolyglotApp::with_defaults();
+        let (tx, _cancel) = app.begin_job(JobKind::Make, "Scanning…");
+        tx.send(JobEvent::Cancelled).unwrap();
+        drop(tx);
+        app.poll_job();
+        assert!(app.job.is_none());
+        assert!(logged(&app, "cancelled") && !logged(&app, "internal error"));
     }
 }

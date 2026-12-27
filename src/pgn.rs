@@ -14,6 +14,13 @@
 //! reader is streaming, so a large PGN archive is never loaded into memory as a
 //! whole.
 //!
+//! # Malformed input
+//!
+//! Only I/O failures are returned as errors. Anything wrong with the text is
+//! confined to the game it occurs in: the reader resynchronises at the next tag
+//! or game and reports the reason in [`Game::error`]. The engine then skips that
+//! game, or aborts if strict parsing is enabled.
+//!
 //! # Extending the parser
 //!
 //! To support another PGN feature, start with [`Token`] and [`Lexer`]. Add the
@@ -22,11 +29,12 @@
 //! keep it or ignore it. The book engine only sees [`Game`], so parser changes
 //! do not leak into the engine.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 
 /// The lexical units understood by the reader.
 ///
@@ -45,9 +53,12 @@ pub enum Token {
     CloseParen,
     /// `.` — move-number punctuation.
     Dot,
-    /// `!`, `?`, `$12`, or a similar annotation.
+    /// `!`, `?`, `$12`, `±`, `+-`, or a similar annotation.
     Nag,
     /// A move, tag name, or any other word-like symbol.
+    ///
+    /// Unknown characters also end up here. They never form a legal move, so
+    /// the affected game is rejected during move validation.
     Symbol(String),
     /// A decimal integer, usually a move number.
     Integer(String),
@@ -63,12 +74,18 @@ pub enum Token {
 
 /// A streaming byte lexer with line/column tracking for diagnostics.
 ///
-/// The lexer keeps only a single look-ahead byte through [`BufRead`], so it is
-/// suitable for multi-gigabyte PGN archives.
+/// The lexer keeps only a few look-ahead bytes, so it is suitable for
+/// multi-gigabyte PGN archives.
 pub struct Lexer<R: BufRead> {
     reader: R,
+    /// Bytes handed back by [`Lexer::at_event_tag`]; read before `reader`.
+    unread: VecDeque<u8>,
+    /// First syntax problem since the last [`Lexer::take_problem`].
+    problem: Option<String>,
     line: u32,
     column: u32,
+    /// Bytes taken from `reader`.
+    position: u64,
 }
 
 impl<R: BufRead> Lexer<R> {
@@ -76,8 +93,11 @@ impl<R: BufRead> Lexer<R> {
     pub fn new(reader: R) -> Self {
         Self {
             reader,
+            unread: VecDeque::new(),
+            problem: None,
             line: 1,
             column: 0,
+            position: 0,
         }
     }
 
@@ -86,21 +106,30 @@ impl<R: BufRead> Lexer<R> {
         self.line
     }
 
+    /// Returns and clears the first syntax problem seen since the last call.
+    pub fn take_problem(&mut self) -> Option<String> {
+        self.problem.take()
+    }
+
+    fn report(&mut self, problem: String) {
+        self.problem.get_or_insert(problem);
+    }
+
     fn peek(&mut self) -> Result<Option<u8>> {
-        let byte = {
-            let buf = self.reader.fill_buf().context("reading PGN")?;
-            buf.first().copied()
-        };
-        Ok(byte)
+        if let Some(&byte) = self.unread.front() {
+            return Ok(Some(byte));
+        }
+        let buf = self.reader.fill_buf().context("reading PGN")?;
+        Ok(buf.first().copied())
     }
 
     fn next_byte(&mut self) -> Result<Option<u8>> {
-        let byte = {
-            let buf = self.reader.fill_buf().context("reading PGN")?;
-            buf.first().copied()
-        };
+        let byte = self.peek()?;
         if let Some(b) = byte {
-            self.reader.consume(1);
+            if self.unread.pop_front().is_none() {
+                self.reader.consume(1);
+                self.position += 1;
+            }
             if b == b'\n' {
                 self.line += 1;
                 self.column = 0;
@@ -109,6 +138,47 @@ impl<R: BufRead> Lexer<R> {
             }
         }
         Ok(byte)
+    }
+
+    /// Checks whether `literal` comes next, without consuming it.
+    ///
+    /// The literal must not contain a newline.
+    fn is_next(&mut self, literal: &[u8]) -> Result<bool> {
+        let column = self.column;
+        let mut matched = 0;
+        while matched < literal.len() && self.peek()? == Some(literal[matched]) {
+            self.next_byte()?;
+            matched += 1;
+        }
+        for &byte in literal[..matched].iter().rev() {
+            self.unread.push_front(byte);
+        }
+        self.column = column;
+        Ok(matched == literal.len())
+    }
+
+    /// Checks for `[Event "` at the start of a line without consuming it.
+    ///
+    /// PGN games begin with this tag, so finding it inside a comment means that
+    /// the comment was never closed.
+    fn at_event_tag(&mut self) -> Result<bool> {
+        Ok(self.column == 0 && self.is_next(b"[Event \"")?)
+    }
+
+    fn skip_comment(&mut self) -> Result<()> {
+        let start = self.line;
+        loop {
+            if self.at_event_tag()? {
+                break;
+            }
+            match self.next_byte()? {
+                Some(b'}') => return Ok(()),
+                Some(_) => {}
+                None => break,
+            }
+        }
+        self.report(format!("unterminated comment at line {start}"));
+        Ok(())
     }
 
     fn skip_line(&mut self) -> Result<()> {
@@ -136,18 +206,13 @@ impl<R: BufRead> Lexer<R> {
                 return Ok(());
             };
             match b {
-                b' ' | b'\t' | b'\r' | b'\n' => {
+                // Control characters include the Ctrl-Z that ends old DOS files.
+                _ if b == b' ' || b.is_ascii_control() => {
                     self.next_byte()?;
                 }
                 b'{' => {
                     self.next_byte()?;
-                    loop {
-                        match self.next_byte()? {
-                            Some(b'}') => break,
-                            Some(_) => {}
-                            None => bail!("unterminated comment at line {}", self.line),
-                        }
-                    }
+                    self.skip_comment()?;
                 }
                 b';' => {
                     self.next_byte()?;
@@ -172,49 +237,86 @@ impl<R: BufRead> Lexer<R> {
                 break;
             }
         }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        if text.is_empty() {
-            bail!("empty symbol at line {}", self.line);
+        // `e.p.` belongs to the move (`exd6e.p.`) or stands alone (`exd6 e.p.`).
+        // Its dots must not be read as move-number punctuation.
+        if bytes.last() == Some(&b'e') && self.is_next(b".p")? {
+            for _ in 0..2 {
+                bytes.extend(self.next_byte()?);
+            }
+            if self.peek()? == Some(b'.') {
+                bytes.extend(self.next_byte()?);
+            }
         }
+        let text = decode_text(bytes);
         if text.chars().all(|c| c.is_ascii_digit()) {
             Ok(Token::Integer(text))
-        } else if matches!(text.as_str(), "1-0" | "0-1" | "1/2-1/2") {
-            Ok(Token::Result(text))
+        } else if let Some(result) = parse_result(&text) {
+            Ok(Token::Result(result.to_owned()))
         } else {
             Ok(Token::Symbol(text))
         }
     }
 
-    fn read_string(&mut self) -> Result<String> {
+    /// Reads a run that does not start like a move, such as `--`, `±` or `½-½`.
+    ///
+    /// Known annotations are ignored. Everything else is kept as a symbol, so
+    /// a figurine move like `♘f3` can never be mistaken for the pawn move `f3`.
+    fn read_other(&mut self) -> Result<Token> {
         let mut bytes = Vec::new();
-        loop {
-            let Some(b) = self.next_byte()? else {
-                bail!("unterminated string at line {}", self.line);
-            };
-            match b {
-                b'"' => break,
-                b'\\' => {
-                    let Some(escaped) = self.next_byte()? else {
-                        bail!("unterminated escape at line {}", self.line);
-                    };
-                    if escaped == b'"' || escaped == b'\\' {
-                        bytes.push(escaped);
-                    } else {
-                        bytes.push(b'\\');
-                        bytes.push(escaped);
-                    }
-                }
-                _ => bytes.push(b),
+        while let Some(b) = self.peek()? {
+            if !bytes.is_empty() && !is_symbol_next(b) && b.is_ascii() {
+                break;
+            }
+            bytes.push(b);
+            self.next_byte()?;
+            if b.is_ascii() && !is_symbol_next(b) {
+                break;
             }
         }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        let text = decode_text(bytes);
+        Ok(if let Some(result) = parse_result(&text) {
+            Token::Result(result.to_owned())
+        } else if is_annotation(&text) {
+            Token::Nag
+        } else {
+            Token::Symbol(text)
+        })
+    }
+
+    fn read_string(&mut self) -> Result<String> {
+        let start = self.line;
+        let mut bytes = Vec::new();
+        loop {
+            // A tag at the start of a line means the closing quote is missing.
+            let next = if self.column == 0 && self.peek()? == Some(b'[') {
+                None
+            } else {
+                self.next_byte()?
+            };
+            match next {
+                None => {
+                    self.report(format!("unterminated string at line {start}"));
+                    break;
+                }
+                Some(b'"') => break,
+                Some(b'\\') => match self.peek()? {
+                    Some(escaped @ (b'"' | b'\\')) => {
+                        self.next_byte()?;
+                        bytes.push(escaped);
+                    }
+                    _ => bytes.push(b'\\'),
+                },
+                Some(b) => bytes.push(b),
+            }
+        }
+        Ok(decode_text(bytes))
     }
 
     /// Reads the next token, skipping whitespace and comments.
     ///
     /// Comments (`{...}`, `;...`, and line-leading `%...`) are treated as
-    /// whitespace. An unterminated comment or string is reported as an error
-    /// with the current line number.
+    /// whitespace. Only I/O failures are errors; an unterminated comment or
+    /// string is available from [`Lexer::take_problem`].
     pub fn next_token(&mut self) -> Result<Token> {
         self.skip_ignored()?;
         let Some(b) = self.peek()? else {
@@ -257,18 +359,15 @@ impl<R: BufRead> Lexer<R> {
             b'$' => {
                 self.next_byte()?;
                 let mut digits = 0;
-                while let Some(d) = self.peek()? {
-                    if d.is_ascii_digit() {
-                        digits += 1;
-                        self.next_byte()?;
-                    } else {
-                        break;
-                    }
+                while self.peek()?.is_some_and(|d| d.is_ascii_digit()) {
+                    digits += 1;
+                    self.next_byte()?;
                 }
-                if digits == 0 {
-                    bail!("malformed NAG at line {}", self.line);
-                }
-                Ok(Token::Nag)
+                Ok(if digits == 0 {
+                    Token::Symbol("$".to_owned())
+                } else {
+                    Token::Nag
+                })
             }
             b'!' | b'?' => {
                 let first = b;
@@ -286,13 +385,69 @@ impl<R: BufRead> Lexer<R> {
                 Ok(Token::Nag)
             }
             _ if b.is_ascii_alphanumeric() => self.read_symbol(),
-            _ => bail!("unexpected character {:?} at line {}", b as char, self.line),
+            _ => self.read_other(),
         }
     }
 }
 
 fn is_symbol_next(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'#' | b'=' | b':' | b'-' | b'/')
+}
+
+/// Decodes text as UTF-8 or, if that is not possible, as Windows-1252.
+///
+/// The PGN standard prescribes Latin-1, of which Windows-1252 is a superset,
+/// while newer files use UTF-8. Deciding per string also handles archives that
+/// were concatenated from both kinds.
+fn decode_text(bytes: Vec<u8>) -> String {
+    /// Characters for 0x80–0x9F. Unassigned bytes keep their code point.
+    const WINDOWS: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    String::from_utf8(bytes).unwrap_or_else(|error| {
+        error
+            .into_bytes()
+            .into_iter()
+            .map(|byte| match byte {
+                0x80..=0x9f => WINDOWS[usize::from(byte - 0x80)],
+                _ => char::from(byte),
+            })
+            .collect()
+    })
+}
+
+/// Maps the common spellings of a finished game to the PGN result.
+fn parse_result(text: &str) -> Option<&'static str> {
+    match text {
+        "1-0" => Some("1-0"),
+        "0-1" => Some("0-1"),
+        "1/2-1/2" | "1/2" | "½-½" | "½–½" | "½" => Some("1/2-1/2"),
+        _ => None,
+    }
+}
+
+/// Recognises evaluation signs that some programs write instead of a NAG.
+///
+/// `--` is deliberately absent: it is a null move, which a book cannot store.
+fn is_annotation(text: &str) -> bool {
+    const SIGNS: &str = "±∓⩲⩱=∞⯹□■○●⊕⨁⊙⨀⟳↻↑→⇆⇄⇔△∆Δ⌓≥≤‼⁇⁉⁈\u{a0}\u{fe0e}\u{fe0f}\u{feff}";
+    matches!(
+        text,
+        "+" | "++"
+            | "#"
+            | "+-"
+            | "-+"
+            | "+/-"
+            | "-/+"
+            | "+/="
+            | "=/+"
+            | "+="
+            | "=+"
+            | "+--"
+            | "--+"
+    ) || text.chars().all(|character| SIGNS.contains(character))
 }
 
 /// One PGN game, reduced to the parts the book engine needs.
@@ -306,6 +461,11 @@ pub struct Game {
     pub result_token: Option<String>,
     /// Source line where the game started, for diagnostics.
     pub line: u32,
+    /// Why the game could not be read completely, if its syntax is broken.
+    ///
+    /// The other fields then hold whatever was readable and must not be used
+    /// for a book.
+    pub error: Option<String>,
 }
 
 impl Game {
@@ -316,17 +476,33 @@ impl Game {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
+
+    /// The game result as `1-0`, `0-1`, `1/2-1/2` or `*`.
+    ///
+    /// The `Result` tag has priority. If it is missing or not a valid result,
+    /// the result written after the moves is used.
+    pub fn result(&self) -> &'static str {
+        match self.tag("Result").map(str::trim) {
+            Some("*") => "*",
+            tag => tag
+                .and_then(parse_result)
+                .or_else(|| self.result_token.as_deref().and_then(parse_result))
+                .unwrap_or("*"),
+        }
+    }
 }
 
-/// Streaming game reader with one token of pushback.
+/// Streaming game reader with token pushback.
 ///
 /// `next_game` is deliberately tolerant: a game without tags is accepted, an
 /// unterminated result is accepted at EOF, and a new tag section is treated as
-/// the start of the next game. This makes the GUI usable with imperfect
+/// the start of the next game. Broken syntax only affects the game it occurs in;
+/// see [`Game::error`]. This makes the GUI usable with imperfect
 /// real-world PGN collections; strict mode is enforced later by the engine.
 pub struct PgnReader<R: BufRead> {
     lexer: Lexer<R>,
-    pushback: Option<Token>,
+    /// Tokens to read again; the last one comes first.
+    pushback: Vec<Token>,
     /// 1-based number of games yielded so far.
     pub game_number: u64,
 }
@@ -345,13 +521,18 @@ impl<R: BufRead> PgnReader<R> {
     pub fn new(reader: R) -> Self {
         Self {
             lexer: Lexer::new(reader),
-            pushback: None,
+            pushback: Vec::new(),
             game_number: 0,
         }
     }
 
+    /// Number of bytes read so far, for progress reporting.
+    pub fn position(&self) -> u64 {
+        self.lexer.position
+    }
+
     fn read_token(&mut self) -> Result<Token> {
-        if let Some(token) = self.pushback.take() {
+        if let Some(token) = self.pushback.pop() {
             Ok(token)
         } else {
             self.lexer.next_token()
@@ -359,25 +540,44 @@ impl<R: BufRead> PgnReader<R> {
     }
 
     fn push_token(&mut self, token: Token) {
-        self.pushback = Some(token);
+        self.pushback.push(token);
     }
 
     /// Consumes consecutive tag pairs until the next movetext token.
+    ///
+    /// The caller has already read the first `[`. A malformed tag is reported
+    /// and skipped; the remaining tags are still read.
     fn read_tags(&mut self) -> Result<Vec<(String, String)>> {
-        let mut tags = Vec::new();
+        let mut tags: Vec<(String, String)> = Vec::new();
         loop {
-            let name = self.read_token()?;
-            let value = self.read_token()?;
-            let end = self.read_token()?;
-            match (name, value, end) {
-                (Token::Symbol(name), Token::Str(value), Token::TagEnd) => {
+            let line = self.lexer.line();
+            match self.read_tag()? {
+                Ok((name, value)) => {
+                    // A broken tag or comment may have swallowed the movetext
+                    // after it. An Event tag then belongs to the next game.
+                    if self.lexer.problem.is_some() && name == "Event" && !tags.is_empty() {
+                        for token in [
+                            Token::TagEnd,
+                            Token::Str(value),
+                            Token::Symbol(name),
+                            Token::TagStart,
+                        ] {
+                            self.push_token(token);
+                        }
+                        return Ok(tags);
+                    }
                     tags.push((name, value));
                 }
-                _ => {
-                    bail!(
-                        "malformed tag near line {} (expected [Name \"Value\"])",
-                        self.lexer.line()
-                    )
+                Err(unexpected) => {
+                    self.lexer.report(format!(
+                        "malformed tag at line {line} (expected [Name \"Value\"])"
+                    ));
+                    if self.lexer.line() == line {
+                        self.lexer.skip_line()?;
+                    } else {
+                        // The tag was cut off; this token follows it.
+                        self.push_token(unexpected);
+                    }
                 }
             }
 
@@ -389,14 +589,42 @@ impl<R: BufRead> PgnReader<R> {
         }
     }
 
+    /// Reads `Name "Value"]`, or returns the first token that does not fit.
+    fn read_tag(&mut self) -> Result<std::result::Result<(String, String), Token>> {
+        let name = match self.read_token()? {
+            Token::Symbol(name) => name,
+            other => return Ok(Err(other)),
+        };
+        let value = match self.read_token()? {
+            Token::Str(value) => value,
+            other => return Ok(Err(other)),
+        };
+        match self.read_token()? {
+            Token::TagEnd => Ok(Ok((name, value))),
+            other => Ok(Err(other)),
+        }
+    }
+
     /// Skips a parenthesised variation, including nested variations.
+    ///
+    /// A tag at the start of a line, or the end of the file, means that the
+    /// variation was never closed.
     fn skip_variation(&mut self) -> Result<()> {
+        let start = self.lexer.line();
         let mut depth = 1usize;
         while depth > 0 {
             match self.read_token()? {
-                Token::Eof => bail!("unterminated variation at line {}", self.lexer.line()),
                 Token::OpenParen => depth += 1,
                 Token::CloseParen => depth -= 1,
+                token
+                    if token == Token::Eof
+                        || (token == Token::TagStart && self.lexer.column == 1) =>
+                {
+                    self.lexer
+                        .report(format!("unterminated variation at line {start}"));
+                    self.push_token(token);
+                    return Ok(());
+                }
                 _ => {}
             }
         }
@@ -425,6 +653,8 @@ impl<R: BufRead> PgnReader<R> {
                     *result_token = Some(result);
                     return Ok(());
                 }
+                // A detached en-passant remark is not a move.
+                Token::Symbol(mv) if matches!(mv.as_str(), "e.p." | "e.p" | "ep") => {}
                 Token::Symbol(mv) => moves.push(mv),
                 Token::OpenParen => self.skip_variation()?,
                 Token::Integer(_)
@@ -444,10 +674,22 @@ impl<R: BufRead> PgnReader<R> {
     /// Tag parsing consumes complete `[Name "Value"]` triplets. Movetext parsing
     /// walks tokens until a result token, EOF, or the next tag section. Variation
     /// trees are skipped recursively so only the main line reaches the engine.
+    /// Broken syntax is returned as a game with [`Game::error`] set.
     pub fn next_game(&mut self) -> Result<Option<Game>> {
         loop {
             let start_line = self.lexer.line();
             let first = self.read_token()?;
+            if let Some(problem) = self.lexer.take_problem() {
+                // Broken text between two games, such as an unclosed comment
+                // after a result. It must not be blamed on the next game.
+                self.push_token(first);
+                self.game_number += 1;
+                return Ok(Some(Game {
+                    line: start_line,
+                    error: Some(problem),
+                    ..Default::default()
+                }));
+            }
             match first {
                 Token::Eof => return Ok(None),
                 Token::TagStart => {
@@ -456,7 +698,12 @@ impl<R: BufRead> PgnReader<R> {
                     let mut result_token = None;
                     let first_movetext = self.read_token()?;
                     self.read_movetext(first_movetext, &mut moves, &mut result_token)?;
-                    if tags.is_empty() && moves.is_empty() && result_token.is_none() {
+                    let error = self.lexer.take_problem();
+                    if error.is_none()
+                        && tags.is_empty()
+                        && moves.is_empty()
+                        && result_token.is_none()
+                    {
                         continue;
                     }
                     self.game_number += 1;
@@ -465,6 +712,7 @@ impl<R: BufRead> PgnReader<R> {
                         moves,
                         result_token,
                         line: start_line,
+                        error,
                     }));
                 }
                 Token::Symbol(_)
@@ -476,7 +724,8 @@ impl<R: BufRead> PgnReader<R> {
                     let mut moves = Vec::new();
                     let mut result_token = None;
                     self.read_movetext(first, &mut moves, &mut result_token)?;
-                    if moves.is_empty() && result_token.is_none() {
+                    let error = self.lexer.take_problem();
+                    if error.is_none() && moves.is_empty() && result_token.is_none() {
                         continue;
                     }
                     self.game_number += 1;
@@ -485,6 +734,7 @@ impl<R: BufRead> PgnReader<R> {
                         moves,
                         result_token,
                         line: start_line,
+                        error,
                     }));
                 }
                 Token::TagEnd | Token::CloseParen | Token::Str(_) | Token::Other(_) => {}

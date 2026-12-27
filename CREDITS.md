@@ -53,6 +53,11 @@ The application uses the default font stack bundled by `egui`/`epaint`:
 - **emoji-icon-font / egui-icons** — John Slegers, MIT
   (`licenses/emoji-icon-font-MIT.txt`).
 
+`assets/pieces.ttf`, used for the pieces on the explorer board, is a subset of
+the same **emoji-icon-font** with only the chess symbols U+2654 to U+265F. It was
+created with `pyftsubset emoji-icon-font.ttf --unicodes=2654-265F --no-hinting
+--desubroutinize`.
+
 ## Polyglot
 
 - Project: [ddugovic/polyglot](https://github.com/ddugovic/polyglot/tree/master)

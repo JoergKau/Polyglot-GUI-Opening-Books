@@ -7,10 +7,11 @@
 //! constants below are the only colours the rest of the UI should reference;
 //! changing a token here updates every screen consistently.
 //!
-//! `apply` also installs two embedded fonts:
+//! `apply` also installs three embedded fonts:
 //!
 //! * `icons` — monochrome interface glyphs,
-//! * `chess` — the knight used by the brand mark.
+//! * `chess` — the knight used by the brand mark,
+//! * `pieces` — the Unicode chess symbols used on the explorer board.
 //!
 //! To add a new reusable surface, prefer a small frame helper in this module
 //! over repeating colours and margins in a screen.
@@ -56,10 +57,12 @@ pub const WARN: Color32 = Color32::from_rgb(232, 172, 86);
 /// Error/destructive state.
 pub const DANGER: Color32 = Color32::from_rgb(235, 111, 111);
 
-/// Registers the two embedded icon fonts and installs the application style.
+/// Registers the embedded icon fonts and installs the application style.
 ///
 /// * `icons` contains the monochrome interface glyphs.
 /// * `chess` contains the chess-piece glyphs used by the brand mark.
+/// * `pieces` contains the symbols U+2654 to U+265F, so that the board looks the
+///   same on every system.
 pub fn apply(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
@@ -73,6 +76,16 @@ pub fn apply(ctx: &egui::Context) {
         Arc::new(egui::FontData::from_static(include_bytes!(
             "../assets/chess.ttf"
         ))),
+    );
+    fonts.font_data.insert(
+        "pieces".to_owned(),
+        Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/pieces.ttf"
+        ))),
+    );
+    fonts.families.insert(
+        egui::FontFamily::Name("pieces".into()),
+        vec!["pieces".to_owned()],
     );
     fonts.families.insert(
         egui::FontFamily::Name("icons".into()),
@@ -221,6 +234,11 @@ pub fn icon_font(size: f32) -> FontId {
 /// The font used for chess-piece glyphs.
 pub fn chess_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("chess".into()))
+}
+
+/// The font used for the pieces on the explorer board.
+pub fn piece_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("pieces".into()))
 }
 
 /// A coloured interface glyph.
